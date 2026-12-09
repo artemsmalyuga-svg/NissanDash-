@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- FTDI (например, FT232) -->
+    <usb-device vendor-id="1027" />
+    <!-- CH340 -->
+    <usb-device vendor-id="6790" />
+</resources>
