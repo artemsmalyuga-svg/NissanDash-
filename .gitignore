@@ -1,0 +1,17 @@
+# Скомпилированные файлы и кэш
+*.iml
+.gradle/
+/local.properties
+/.idea/
+.DS_Store
+/build/
+/captures/
+.externalNativeBuild
+.cxx
+*.apk
+*.aab
+*.keystore
+*.jks
+
+# Файлы, связанные с Google Services (если используются)
+google-services.json
