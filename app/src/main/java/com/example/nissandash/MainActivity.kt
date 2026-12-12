@@ -42,6 +42,9 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.sin
 import kotlin.random.Random
@@ -100,8 +103,8 @@ data class AppSettings(
 
 data class DashState(
     val rpm: Float = 0f, val speed: Float = 0f, val gear: String = "N",
-    val coolant: Float = 40f, val batt: Float = 12.5f,
-    val odo: Int = 123190, val trip: Float = 0f,
+    val coolant: Float = 0f, val batt: Float = 0f,
+    val trip: Float = 0f,
     val time: String = "12:00", val avgCons: String = "--.-", val range: Int = 0
 )
 
@@ -119,6 +122,10 @@ fun DashboardScreen() {
     var showDiagnostics by remember { mutableStateOf(false) }
     var isUsbMode by remember { mutableStateOf(false) }
 
+    // Демо-режим ВЫКЛЮЧЕН по умолчанию
+    var isDemoMode by remember { mutableStateOf(false) }
+
+    // === НАСТРОЙКИ ===
     var settings by remember {
         mutableStateOf(
             AppSettings(
@@ -136,46 +143,85 @@ fun DashboardScreen() {
         )
     }
 
+    // === СОХРАНЯЕМЫЕ ВЕЛИЧИНЫ ===
+    // Только топливо и ODO сохраняются между запусками
     var currentFuel by remember { mutableStateOf(prefs.getFloat("currentFuel", 20f)) }
+    var currentOdo by remember { mutableStateOf(prefs.getFloat("savedOdo", 123190f)) }
+
     var state by remember { mutableStateOf(DashState()) }
     var mode by remember { mutableStateOf("idle") }
     var isNightMode by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
-    var showLog by remember { mutableStateOf(false) } // Состояние для окна логов
+    var showLog by remember { mutableStateOf(false) }
+
+    // Для отслеживания смены суток (сброс TRIP в 00:00)
+    val dateFormat = remember { SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()) }
+    var lastDateStr by remember { mutableStateOf(dateFormat.format(Date()).substring(0, 10)) }
 
     val vfdColor = if (isNightMode) Color(0xFF7A8B99) else VfdMain
     val vfdGlowColor = if (isNightMode) Color(0x00FFFFFF) else VfdGlow
     val bgInner = if (isNightMode) Color(0xFF020202) else BgPanel
     val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
 
-    var currentTemp by remember { mutableStateOf(40f) }
-    var currentBatt by remember { mutableStateOf(12.5f) }
+    var currentTemp by remember { mutableStateOf(0f) }
+    var currentBatt by remember { mutableStateOf(0f) }
 
-    // ЦИКЛ ОБНОВЛЕНИЯ ДАННЫХ
-    LaunchedEffect(mode, isUsbMode) {
+    // Автоотключение демо при подключении USB
+    LaunchedEffect(realData.isConnected) {
+        if (realData.isConnected) {
+            isDemoMode = false
+        }
+    }
+
+    // СБРОС ВСЕХ ДИНАМИЧЕСКИХ ДАННЫХ при выключении демо-режима (ODO НЕ трогаем!)
+    LaunchedEffect(isDemoMode) {
+        if (!isDemoMode && !realData.isConnected) {
+            state = state.copy(
+                rpm = 0f, speed = 0f, gear = "N", coolant = 0f, batt = 0f,
+                trip = 0f, avgCons = "--.-", range = 0
+            )
+        }
+    }
+
+    // ГЛАВНЫЙ ЦИКЛ
+    LaunchedEffect(mode, isUsbMode, isDemoMode) {
         var phase = 0f
-        var totalDist = 0f
+        var sessionDist = 0f
+        var frameCounter = 0
 
         while (true) {
             delay(50)
             val dt = 0.05f
             phase += dt
+            frameCounter++
 
-            val currentTime = java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(java.util.Date())
+            val nowStr = dateFormat.format(Date())
+            val currentDate = nowStr.substring(0, 10)
+            val currentTime = nowStr.substring(11, 16)
+
+            // Сброс TRIP в полночь
+            if (currentDate != lastDateStr) {
+                state = state.copy(trip = 0f)
+                lastDateStr = currentDate
+            }
 
             if (isUsbMode && realData.isConnected) {
-                // === РЕАЛЬНЫЕ ДАННЫЕ ОТ ЭБУ ===
+                // === РЕАЛЬНЫЕ ДАННЫЕ ===
                 val gear = calculateGear(realData.speed, realData.rpm, settings)
+                val distFrame = (realData.speed / 3600f) * dt
+                currentOdo += distFrame
+
                 state = state.copy(
                     rpm = realData.rpm,
                     speed = realData.speed,
                     coolant = realData.coolant,
                     batt = realData.batt,
                     gear = gear,
-                    time = currentTime
+                    time = currentTime,
+                    trip = state.trip + distFrame
                 )
-            } else {
-                // === ДЕМО-РЕЖИМ ===
+            } else if (isDemoMode) {
+                // === ДЕМО ===
                 val targetRpm = when (mode) {
                     "idle" -> 850f + sin(phase * 2) * 30f
                     "rev" -> { val c = (phase % 3f) / 3f; if (c < 0.5f) 850f + (c * 2f) * 7000f else 850f + (1f - (c - 0.5f) * 2f) * 7000f }
@@ -193,15 +239,16 @@ fun DashboardScreen() {
                 val targetTemp = 90f + sin(phase * 0.5f) * 2f
                 currentTemp += (targetTemp - currentTemp) * 0.005f
                 if (mode == "rev" && phase > 10f) currentTemp += 0.5f
-                if (currentTemp < 40f) currentTemp = 40f
+                if (currentTemp < 40f && phase > 0.1f) currentTemp = 40f
 
                 val targetBatt = 12.2f + (cRpm / 8000f) * 2.0f + (Random.nextFloat() * 0.1f - 0.05f)
                 currentBatt += (targetBatt - currentBatt) * 0.1f
                 if (cRpm > 7000f) currentBatt = 15.2f
-                else if (mode == "idle" && currentBatt < 11.5f) currentBatt = 12.0f
+                else if (mode == "idle" && currentBatt < 11.5f && phase > 0.1f) currentBatt = 12.0f
 
                 val distFrame = (cSpeed / 3600f) * dt
-                totalDist += distFrame
+                sessionDist += distFrame
+                currentOdo += distFrame
 
                 val instantCons = if (cSpeed < 2f) 1.0f + (cRpm / 8000f) * 2.0f else 6.0f + (cRpm / 1000f) * 1.5f
                 val fuelUsed = if (cSpeed < 2f) instantCons * (dt / 3600f) else (instantCons / 100f) * distFrame
@@ -209,20 +256,31 @@ fun DashboardScreen() {
 
                 if (demoFuelUsed > 0f) {
                     currentFuel = (currentFuel - demoFuelUsed).coerceAtLeast(0f)
-                    prefs.edit().putFloat("currentFuel", currentFuel).apply()
                 }
 
                 val gear = calculateGear(cSpeed, cRpm, settings)
-                val realAvg = if (totalDist > 0.01f) (instantCons / 100f) * 100f else 0f
-                val avgStr = if (totalDist > 0.05f) String.format("%.1f", realAvg) else "--.-"
+                val realAvg = if (sessionDist > 0.01f) (fuelUsed / sessionDist) * 100f * 50f else 0f
+                val avgStr = if (sessionDist > 0.05f) String.format("%.1f", realAvg.coerceAtMost(99f)) else "--.-"
                 val calcAvg = if (realAvg > 0.1f) realAvg else 10f
                 val rangeVal = ((currentFuel / calcAvg) * 100).toInt()
 
                 state = state.copy(
                     rpm = cRpm, speed = cSpeed, gear = gear,
                     coolant = currentTemp, batt = currentBatt,
-                    trip = totalDist, time = currentTime, avgCons = avgStr, range = rangeVal
+                    trip = state.trip + distFrame,
+                    time = currentTime, avgCons = avgStr, range = rangeVal
                 )
+            } else {
+                // === ПАУЗА ===
+                state = state.copy(time = currentTime)
+            }
+
+            // СОХРАНЕНИЕ РАЗ В СЕКУНДУ (20 кадров по 50 мс)
+            if (frameCounter % 20 == 0) {
+                prefs.edit()
+                    .putFloat("currentFuel", currentFuel)
+                    .putFloat("savedOdo", currentOdo)
+                    .apply()
             }
         }
     }
@@ -242,7 +300,20 @@ fun DashboardScreen() {
 
                 // 1. ВЕРХНЯЯ ПАНЕЛЬ
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Text("ДЕНЬ/НОЧЬ", color = Color.Gray, fontSize = 10.sp, modifier = Modifier.border(1.dp, BorderColor, BoxShape).clickable { isNightMode = !isNightMode }.padding(horizontal = 6.dp, vertical = 4.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("ДЕНЬ/НОЧЬ", color = Color.Gray, fontSize = 10.sp, modifier = Modifier.border(1.dp, BorderColor, BoxShape).clickable { isNightMode = !isNightMode }.padding(horizontal = 6.dp, vertical = 4.dp))
+
+                        Text(
+                            text = "ДЕМО",
+                            color = if (isDemoMode) VfdAmber else Color.Gray,
+                            fontSize = 10.sp,
+                            modifier = Modifier.border(1.dp, if (isDemoMode) VfdAmber else BorderColor, BoxShape)
+                                .clickable {
+                                    isDemoMode = !isDemoMode
+                                    if (isDemoMode) mode = "idle"
+                                }.padding(horizontal = 6.dp, vertical = 4.dp)
+                        )
+                    }
 
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
@@ -304,21 +375,39 @@ fun DashboardScreen() {
                     }
                 }
 
-                // 4. НИЗ
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) { Text("AVG", color = Color.Gray, fontSize = 8.sp); InsetBox(width = 65.dp, height = 22.dp) { Text(state.avgCons, style = textStyle, fontSize = 11.sp) } }
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) { Text("RANGE", color = Color.Gray, fontSize = 8.sp); InsetBox(width = 75.dp, height = 22.dp) { Text("${state.range} km", style = textStyle, fontSize = 11.sp) } }
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) { Text("ODO", color = Color.Gray, fontSize = 8.sp); InsetBox(width = 85.dp, height = 22.dp) { Text("${state.odo + state.trip.toInt()}", style = textStyle, fontSize = 11.sp) } }
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) { Text("TIME", color = Color.Gray, fontSize = 8.sp); InsetBox(width = 55.dp, height = 22.dp) { Text(state.time, style = textStyle, fontSize = 11.sp) } }
+                // 4. НИЗ - 5 ячеек
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.weight(1f)) {
+                        Text("AVG", color = Color.Gray, fontSize = 8.sp)
+                        InsetBox(modifier = Modifier.fillMaxWidth().height(22.dp)) { Text(state.avgCons, style = textStyle, fontSize = 10.sp) }
+                    }
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.weight(1f)) {
+                        Text("RANGE", color = Color.Gray, fontSize = 8.sp)
+                        InsetBox(modifier = Modifier.fillMaxWidth().height(22.dp)) { Text("${state.range}", style = textStyle, fontSize = 10.sp) }
+                    }
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.weight(1f)) {
+                        Text("TRIP", color = Color.Gray, fontSize = 8.sp)
+                        InsetBox(modifier = Modifier.fillMaxWidth().height(22.dp)) { Text(String.format("%.1f", state.trip), style = textStyle, fontSize = 10.sp) }
+                    }
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.weight(1.3f)) {
+                        Text("ODO", color = Color.Gray, fontSize = 8.sp)
+                        InsetBox(modifier = Modifier.fillMaxWidth().height(22.dp)) { Text("${currentOdo.toInt()}", style = textStyle, fontSize = 10.sp) }
+                    }
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.weight(1f)) {
+                        Text("TIME", color = Color.Gray, fontSize = 8.sp)
+                        InsetBox(modifier = Modifier.fillMaxWidth().height(22.dp)) { Text(state.time, style = textStyle, fontSize = 10.sp) }
+                    }
                 }
 
-                // Демо-кнопки (скрываем при подключении USB)
-                if (!realData.isConnected) {
+                // Демо-кнопки
+                if (isDemoMode && !realData.isConnected) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         DemoButton("ХОЛ", mode == "idle") { mode = "idle" }
                         DemoButton("ГАЗ", mode == "rev") { mode = "rev" }
                         DemoButton("ДВИЖ", mode == "drive") { mode = "drive" }
                     }
+                } else {
+                    Spacer(modifier = Modifier.height(34.dp))
                 }
             }
         }
@@ -451,6 +540,13 @@ fun DashboardScreen() {
         Dialog(onDismissRequest = { showSettings = false }) {
             Column(modifier = Modifier.fillMaxWidth().background(Color(0xFF111111), RoundedCornerShape(8.dp)).border(2.dp, VfdMain, RoundedCornerShape(8.dp)).padding(16.dp).verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally) {
                 Text("НАСТРОЙКИ", color = VfdMain, fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(bottom = 16.dp))
+
+                SettingsSection("ПРОБЕГ МАШИНЫ") {
+                    SettingsField("Текущий пробег (км)", currentOdo) { newVal ->
+                        currentOdo = newVal
+                        prefs.edit().putFloat("savedOdo", newVal).apply()
+                    }
+                }
 
                 SettingsSection("ТОПЛИВО") {
                     SettingsField("Объем бака (л)", settings.tankCapacity) { newVal -> settings = settings.copy(tankCapacity = newVal); prefs.edit().putFloat("tank", newVal).apply() }
