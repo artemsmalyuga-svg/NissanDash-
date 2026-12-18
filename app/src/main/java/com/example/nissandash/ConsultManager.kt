@@ -31,21 +31,22 @@ class ConsultManager(private val context: Context) {
 
         LogManager.log(TAG, "Найдено USB-устройств: ${drivers.size}")
         if (drivers.isEmpty()) {
-            LogManager.log(TAG, "ОШИБКА: USB-адаптер не найден! Проверьте OTG.")
-            onResult(false)
-            return
+            LogManager.log(TAG, "ОШИБКА: USB-адаптер не найден!")
+            onResult(false); return
         }
 
         val driver = drivers[0]
         val device = driver.device
-        LogManager.log(TAG, "Устройство: ${device.deviceName}, VID:${device.vendorId} PID:${device.productId}")
 
         if (!usbManager.hasPermission(device)) {
-            LogManager.log(TAG, "Нет разрешения на USB. Запрашиваем у пользователя...")
-            val intent = PendingIntent.getBroadcast(context, 0, Intent("com.example.nissandash.USB_PERMISSION"), PendingIntent.FLAG_IMMUTABLE)
+            LogManager.log(TAG, "Нет разрешения на USB. Запрашиваем...")
+            val intent = PendingIntent.getBroadcast(
+                context, 0,
+                Intent("com.example.nissandash.USB_PERMISSION"),
+                PendingIntent.FLAG_IMMUTABLE
+            )
             usbManager.requestPermission(device, intent)
-            onResult(false)
-            return
+            onResult(false); return
         }
 
         scope.launch {
@@ -58,7 +59,7 @@ class ConsultManager(private val context: Context) {
                 LogManager.log(TAG, "Порт открыт (9600, 8-N-1)")
 
                 if (initEcu()) {
-                    LogManager.log(TAG, "Инициализация УСПЕШНА (0x10)")
+                    LogManager.log(TAG, "Инициализация УСПЕШНА")
                     _data.value = _data.value.copy(isConnected = true)
                     onResult(true)
                     startPolling()
@@ -80,23 +81,19 @@ class ConsultManager(private val context: Context) {
         p.write(initCmd, 1000)
         delay(200)
 
-        // Буфер 64 байта (требование FTDI)
         val buf = ByteArray(64)
         val n = p.read(buf, 500)
-
         if (n > 0) {
-            val data = buf.copyOf(n)
-            LogManager.log(TAG, "<- Ответ (${n}б): ${bytesToHex(data)}")
-            // Ищем байт 0x10 в ответе (может быть не первым, если есть эхо)
-            return data.any { it == 0x10.toByte() }
-        } else {
-            LogManager.log(TAG, "<- Ответ: НЕТ (Timeout)")
-            return false
+            LogManager.log(TAG, "<- Ответ ($n б): ${bytesToHex(buf.copyOf(n))}")
+            return buf.copyOf(n).any { it == 0x10.toByte() }
         }
+        LogManager.log(TAG, "<- Ответ: НЕТ (Timeout)")
+        return false
     }
 
     private suspend fun startPolling() {
-        LogManager.log(TAG, "Запущен опрос данных...")
+        LogManager.log(TAG, "Запущен опрос (быстрый режим)...")
+        var counter = 0
         while (scope.isActive && _data.value.isConnected) {
             try {
                 val rpmHigh = readRegister(0x00)
@@ -111,7 +108,13 @@ class ConsultManager(private val context: Context) {
                 val batt = (battRaw * 80) / 1000f
 
                 _data.value = RealData(rpm, speed, temp, batt, isConnected = true)
-                delay(100)
+
+                counter++
+                if (counter % 10 == 0) {
+                    LogManager.log(TAG, "Данные: RPM=$rpm, Speed=$speed, Temp=$temp, Batt=$batt")
+                }
+
+                delay(30)
             } catch (e: Exception) {
                 LogManager.log(TAG, "Ошибка опроса: ${e.message}")
                 _data.value = _data.value.copy(isConnected = false)
@@ -122,30 +125,25 @@ class ConsultManager(private val context: Context) {
 
     private fun readRegister(register: Int): Int {
         val p = port ?: return 0
-        val cmd = byteArrayOf(0x5A.toByte(), register.toByte())
-
         try {
-            p.write(cmd, 500)
+            // Сбрасываем возможные остатки с коротким таймаутом
+            try { p.read(ByteArray(64), 5) } catch (e: Exception) {}
 
-            // Буфер 64 байта
-            val response = ByteArray(64)
-            val n = p.read(response, 500)
+            val cmd = byteArrayOf(0x5A.toByte(), register.toByte(), 0xF0.toByte())
+            p.write(cmd, 200)
 
-            if (n > 0) {
-                val data = response.copyOf(n)
-                // Логируем только если пришли неожиданные данные, чтобы не спамить
-                if (n != 3) {
-                    LogManager.log(TAG, "Рег 0x${Integer.toHexString(register)}: необычный ответ (${n}б): ${bytesToHex(data)}")
+            val buf = ByteArray(64)
+            val n = p.read(buf, 50)
+
+            if (n >= 3) {
+                for (i in 0 until n - 2) {
+                    if (buf[i] == 0xFF.toByte() && buf[i + 1] == 0x01.toByte()) {
+                        return buf[i + 2].toInt() and 0xFF
+                    }
                 }
-
-                // По протоколу Consult обычно: Эхо (0x5A, адрес) + Байт данных
-                // Если ответ >= 3 байт, берем третий (индекс 2)
-                return if (data.size >= 3) data[2].toInt() and 0xFF
-                else if (data.size == 2) data[1].toInt() and 0xFF
-                else data[0].toInt() and 0xFF
             }
         } catch (e: Exception) {
-            LogManager.log(TAG, "Ошибка чтения рег 0x${Integer.toHexString(register)}: ${e.message}")
+            // Тихо игнорируем таймауты
         }
         return 0
     }
@@ -153,28 +151,53 @@ class ConsultManager(private val context: Context) {
     suspend fun getDtcCodes(): List<String> = withContext(Dispatchers.IO) {
         val p = port ?: return@withContext emptyList()
         try {
-            LogManager.log(TAG, "-> Запрос DTC (0x5A 0x03)")
-            p.write(byteArrayOf(0x5A.toByte(), 0x03.toByte()), 1000)
+            // Очистка буфера
+            try { p.read(ByteArray(64), 5) } catch (e: Exception) {}
+
+            LogManager.log(TAG, "-> Запрос DTC (D1 F0)")
+            p.write(byteArrayOf(0xD1.toByte(), 0xF0.toByte()), 500)
             delay(100)
 
-            // Буфер 128 байт (для списка ошибок)
             val response = ByteArray(128)
-            val n = p.read(response, 1000)
+            val n = p.read(response, 500)
 
             if (n > 0) {
                 val data = response.copyOf(n)
-                LogManager.log(TAG, "<- DTC (${n}б): ${bytesToHex(data)}")
+                LogManager.log(TAG, "<- DTC ($n б): ${bytesToHex(data)}")
 
-                val codes = mutableListOf<String>()
-                // Пропускаем эхо (первые 3 байта: 5A 03 и, возможно, счетчик) и ищем коды до 0x55
-                for (i in 3 until n) {
-                    val b = data[i].toInt() and 0xFF
-                    if (b == 0x55) break
-                    codes.add(String.format("%02X", b))
+                // Ищем старт фрейма FF
+                var startIndex = -1
+                for (i in 0 until n) {
+                    if (data[i] == 0xFF.toByte()) {
+                        startIndex = i
+                        break
+                    }
                 }
-                return@withContext if (codes.isEmpty()) listOf("55") else codes
+
+                if (startIndex != -1 && startIndex + 1 < n) {
+                    val count = data[startIndex + 1].toInt() and 0xFF
+                    val payloadStart = startIndex + 2
+
+                    if (payloadStart + count <= n) {
+                        val payload = data.copyOfRange(payloadStart, payloadStart + count)
+
+                        // Код 55 = ошибок нет
+                        if (payload.isNotEmpty() && payload[0] == 0x55.toByte()) {
+                            return@withContext listOf("55")
+                        }
+
+                        // Иначе каждый байт — код ошибки
+                        val codes = mutableListOf<String>()
+                        for (b in payload) {
+                            codes.add(String.format("%02X", b.toInt() and 0xFF))
+                        }
+                        return@withContext if (codes.isEmpty()) listOf("55") else codes
+                    }
+                }
+
+                LogManager.log(TAG, "DTC: не удалось разобрать фрейм")
             } else {
-                LogManager.log(TAG, "<- DTC: НЕТ ОТВЕТА")
+                LogManager.log(TAG, "DTC: нет ответа")
             }
         } catch (e: Exception) {
             LogManager.log(TAG, "Ошибка DTC: ${e.message}")
@@ -185,13 +208,12 @@ class ConsultManager(private val context: Context) {
     suspend fun clearDtcCodes(): Boolean = withContext(Dispatchers.IO) {
         val p = port ?: return@withContext false
         try {
-            LogManager.log(TAG, "-> Сброс DTC (0x5A 0x05)")
-            p.write(byteArrayOf(0x5A.toByte(), 0x05.toByte()), 1000)
-            delay(200)
+            try { p.read(ByteArray(64), 5) } catch (e: Exception) {}
 
-            val response = ByteArray(64) // Буфер 64 байта
-            p.read(response, 500)
-
+            LogManager.log(TAG, "-> Сброс DTC (C1 F0)")
+            p.write(byteArrayOf(0xC1.toByte(), 0xF0.toByte()), 500)
+            delay(100)
+            p.read(ByteArray(64), 300)
             LogManager.log(TAG, "DTC сброшены")
             return@withContext true
         } catch (e: Exception) {
@@ -212,7 +234,7 @@ class ConsultManager(private val context: Context) {
     }
 
     fun disconnect() {
-        LogManager.log(TAG, "Отключение...")
+        LogManager.log(TAG, "Отключение")
         _data.value = RealData(isConnected = false)
         port?.close()
         port = null

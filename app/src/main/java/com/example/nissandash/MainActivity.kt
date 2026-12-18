@@ -49,7 +49,6 @@ import kotlin.math.abs
 import kotlin.math.sin
 import kotlin.random.Random
 
-// --- ЦВЕТА ---
 val VfdMain = Color(0xFFF0F8FF)
 val VfdGlow = Color(0xCCF0F8FF)
 val VfdRed = Color(0xFFFF1A1A)
@@ -61,7 +60,6 @@ val BorderColor = Color(0xFF222222)
 val InsetBg = Color.Black
 val BoxShape = RoundedCornerShape(4.dp)
 
-// --- БАЗА ЗНАНИЙ DTC ---
 val dtcDatabase = mapOf(
     "11" to "Датчик угла коленвала (CAS)",
     "12" to "Датчик массового расхода воздуха (MAF)",
@@ -76,10 +74,8 @@ val dtcDatabase = mapOf(
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
         window.setBackgroundDrawable(ColorDrawable(AndroidColor.BLACK))
         window.decorView.setBackgroundColor(AndroidColor.BLACK)
-
         setContent {
             Surface(modifier = Modifier.fillMaxSize(), color = Color.Black) {
                 DashboardScreen()
@@ -121,11 +117,8 @@ fun DashboardScreen() {
     var isReadingDtc by remember { mutableStateOf(false) }
     var showDiagnostics by remember { mutableStateOf(false) }
     var isUsbMode by remember { mutableStateOf(false) }
-
-    // Демо-режим ВЫКЛЮЧЕН по умолчанию
     var isDemoMode by remember { mutableStateOf(false) }
 
-    // === НАСТРОЙКИ ===
     var settings by remember {
         mutableStateOf(
             AppSettings(
@@ -143,8 +136,6 @@ fun DashboardScreen() {
         )
     }
 
-    // === СОХРАНЯЕМЫЕ ВЕЛИЧИНЫ ===
-    // Только топливо и ODO сохраняются между запусками
     var currentFuel by remember { mutableStateOf(prefs.getFloat("currentFuel", 20f)) }
     var currentOdo by remember { mutableStateOf(prefs.getFloat("savedOdo", 123190f)) }
 
@@ -154,7 +145,6 @@ fun DashboardScreen() {
     var showSettings by remember { mutableStateOf(false) }
     var showLog by remember { mutableStateOf(false) }
 
-    // Для отслеживания смены суток (сброс TRIP в 00:00)
     val dateFormat = remember { SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()) }
     var lastDateStr by remember { mutableStateOf(dateFormat.format(Date()).substring(0, 10)) }
 
@@ -166,14 +156,10 @@ fun DashboardScreen() {
     var currentTemp by remember { mutableStateOf(0f) }
     var currentBatt by remember { mutableStateOf(0f) }
 
-    // Автоотключение демо при подключении USB
     LaunchedEffect(realData.isConnected) {
-        if (realData.isConnected) {
-            isDemoMode = false
-        }
+        if (realData.isConnected) isDemoMode = false
     }
 
-    // СБРОС ВСЕХ ДИНАМИЧЕСКИХ ДАННЫХ при выключении демо-режима (ODO НЕ трогаем!)
     LaunchedEffect(isDemoMode) {
         if (!isDemoMode && !realData.isConnected) {
             state = state.copy(
@@ -183,7 +169,6 @@ fun DashboardScreen() {
         }
     }
 
-    // ГЛАВНЫЙ ЦИКЛ
     LaunchedEffect(mode, isUsbMode, isDemoMode) {
         var phase = 0f
         var sessionDist = 0f
@@ -199,29 +184,21 @@ fun DashboardScreen() {
             val currentDate = nowStr.substring(0, 10)
             val currentTime = nowStr.substring(11, 16)
 
-            // Сброс TRIP в полночь
             if (currentDate != lastDateStr) {
                 state = state.copy(trip = 0f)
                 lastDateStr = currentDate
             }
 
             if (isUsbMode && realData.isConnected) {
-                // === РЕАЛЬНЫЕ ДАННЫЕ ===
                 val gear = calculateGear(realData.speed, realData.rpm, settings)
                 val distFrame = (realData.speed / 3600f) * dt
                 currentOdo += distFrame
-
                 state = state.copy(
-                    rpm = realData.rpm,
-                    speed = realData.speed,
-                    coolant = realData.coolant,
-                    batt = realData.batt,
-                    gear = gear,
-                    time = currentTime,
-                    trip = state.trip + distFrame
+                    rpm = realData.rpm, speed = realData.speed,
+                    coolant = realData.coolant, batt = realData.batt,
+                    gear = gear, time = currentTime, trip = state.trip + distFrame
                 )
             } else if (isDemoMode) {
-                // === ДЕМО ===
                 val targetRpm = when (mode) {
                     "idle" -> 850f + sin(phase * 2) * 30f
                     "rev" -> { val c = (phase % 3f) / 3f; if (c < 0.5f) 850f + (c * 2f) * 7000f else 850f + (1f - (c - 0.5f) * 2f) * 7000f }
@@ -253,10 +230,7 @@ fun DashboardScreen() {
                 val instantCons = if (cSpeed < 2f) 1.0f + (cRpm / 8000f) * 2.0f else 6.0f + (cRpm / 1000f) * 1.5f
                 val fuelUsed = if (cSpeed < 2f) instantCons * (dt / 3600f) else (instantCons / 100f) * distFrame
                 val demoFuelUsed = fuelUsed * 50f
-
-                if (demoFuelUsed > 0f) {
-                    currentFuel = (currentFuel - demoFuelUsed).coerceAtLeast(0f)
-                }
+                if (demoFuelUsed > 0f) currentFuel = (currentFuel - demoFuelUsed).coerceAtLeast(0f)
 
                 val gear = calculateGear(cSpeed, cRpm, settings)
                 val realAvg = if (sessionDist > 0.01f) (fuelUsed / sessionDist) * 100f * 50f else 0f
@@ -271,11 +245,9 @@ fun DashboardScreen() {
                     time = currentTime, avgCons = avgStr, range = rangeVal
                 )
             } else {
-                // === ПАУЗА ===
                 state = state.copy(time = currentTime)
             }
 
-            // СОХРАНЕНИЕ РАЗ В СЕКУНДУ (20 кадров по 50 мс)
             if (frameCounter % 20 == 0) {
                 prefs.edit()
                     .putFloat("currentFuel", currentFuel)
@@ -298,45 +270,18 @@ fun DashboardScreen() {
         Box(modifier = Modifier.fillMaxSize().background(BgDash, RoundedCornerShape(12.dp)).padding(4.dp).background(bgInner, RoundedCornerShape(8.dp)).padding(if(isLandscape) 12.dp else 16.dp)) {
             Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.SpaceBetween, horizontalAlignment = Alignment.CenterHorizontally) {
 
-                // 1. ВЕРХНЯЯ ПАНЕЛЬ
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("ДЕНЬ/НОЧЬ", color = Color.Gray, fontSize = 10.sp, modifier = Modifier.border(1.dp, BorderColor, BoxShape).clickable { isNightMode = !isNightMode }.padding(horizontal = 6.dp, vertical = 4.dp))
-
-                        Text(
-                            text = "ДЕМО",
-                            color = if (isDemoMode) VfdAmber else Color.Gray,
-                            fontSize = 10.sp,
-                            modifier = Modifier.border(1.dp, if (isDemoMode) VfdAmber else BorderColor, BoxShape)
-                                .clickable {
-                                    isDemoMode = !isDemoMode
-                                    if (isDemoMode) mode = "idle"
-                                }.padding(horizontal = 6.dp, vertical = 4.dp)
-                        )
-                    }
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(
-                            text = if (realData.isConnected) "USB OK" else "USB",
-                            color = if (realData.isConnected) VfdGreen else Color.Gray,
-                            fontSize = 10.sp,
-                            modifier = Modifier.border(1.dp, if (realData.isConnected) VfdGreen else BorderColor, BoxShape)
-                                .clickable {
-                                    if (!realData.isConnected) {
-                                        consultManager.connect { success -> isUsbMode = success }
-                                    } else {
-                                        consultManager.disconnect()
-                                        isUsbMode = false
-                                    }
-                                }.padding(horizontal = 6.dp, vertical = 4.dp)
-                        )
-                        Text("LOG", color = Color.Gray, fontSize = 10.sp, modifier = Modifier.border(1.dp, BorderColor, BoxShape).clickable { showLog = true }.padding(horizontal = 6.dp, vertical = 4.dp))
-                        Text("ДИАГ", color = Color.Gray, fontSize = 10.sp, modifier = Modifier.border(1.dp, BorderColor, BoxShape).clickable { showDiagnostics = true }.padding(horizontal = 6.dp, vertical = 4.dp))
-                        Text("SET", color = Color.Gray, fontSize = 10.sp, modifier = Modifier.border(1.dp, BorderColor, BoxShape).clickable { showSettings = true }.padding(horizontal = 6.dp, vertical = 4.dp))
-                    }
+                // ВЕРХ
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("НОЧЬ", color = Color.Gray, fontSize = 9.sp, modifier = Modifier.border(1.dp, BorderColor, BoxShape).clickable { isNightMode = !isNightMode }.padding(horizontal = 4.dp, vertical = 4.dp))
+                    Text("ДЕМО", color = if (isDemoMode) VfdAmber else Color.Gray, fontSize = 9.sp, modifier = Modifier.border(1.dp, if (isDemoMode) VfdAmber else BorderColor, BoxShape).clickable { isDemoMode = !isDemoMode; if (isDemoMode) mode = "idle" }.padding(horizontal = 4.dp, vertical = 4.dp))
+                    Spacer(modifier = Modifier.weight(1f))
+                    Text(if (realData.isConnected) "USB✓" else "USB", color = if (realData.isConnected) VfdGreen else Color.Gray, fontSize = 9.sp, modifier = Modifier.border(1.dp, if (realData.isConnected) VfdGreen else BorderColor, BoxShape).clickable { if (!realData.isConnected) { consultManager.connect { s -> isUsbMode = s } } else { consultManager.disconnect(); isUsbMode = false } }.padding(horizontal = 4.dp, vertical = 4.dp))
+                    Text("LOG", color = Color.Gray, fontSize = 9.sp, modifier = Modifier.border(1.dp, BorderColor, BoxShape).clickable { showLog = true }.padding(horizontal = 4.dp, vertical = 4.dp))
+                    Text("ДИАГ", color = Color.Gray, fontSize = 9.sp, modifier = Modifier.border(1.dp, BorderColor, BoxShape).clickable { showDiagnostics = true }.padding(horizontal = 4.dp, vertical = 4.dp))
+                    Text("SET", color = Color.Gray, fontSize = 9.sp, modifier = Modifier.border(1.dp, BorderColor, BoxShape).clickable { showSettings = true }.padding(horizontal = 4.dp, vertical = 4.dp))
                 }
 
-                // 2. СПИДОМЕТР + GEAR + CHECK
+                // СПИДОМЕТР
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
                     InsetBox(width = if(isLandscape) 160.dp else 180.dp, height = if(isLandscape) 60.dp else 75.dp) {
                         Row(verticalAlignment = Alignment.Bottom) {
@@ -360,46 +305,28 @@ fun DashboardScreen() {
                     }
                 }
 
-                // 3. ДАТЧИКИ + ТАХОМЕТР
+                // ДАТЧИКИ + ТАХОМЕТР
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.Bottom) {
                     VerticalGauge("FUEL", (currentFuel / settings.tankCapacity).coerceIn(0f, 1f), vfdColor, Modifier.height(tachHeight + 30.dp), if (isLowFuel) VfdAmber else Color.LightGray)
-
                     Box(modifier = Modifier.weight(1f).height(tachHeight).widthIn(max = 350.dp).padding(horizontal = 12.dp)) {
                         InsetBox(modifier = Modifier.fillMaxSize()) { Canvas(modifier = Modifier.fillMaxSize().padding(6.dp)) { DrawTach(state.rpm) } }
                         Box(modifier = Modifier.offset(x = 8.dp, y = (-18).dp)) { InsetBox(width = 130.dp, height = 38.dp) { Text("${state.rpm.toInt()} rpm", style = textStyle, fontSize = 20.sp, fontWeight = FontWeight.Bold) } }
                     }
-
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         VerticalGauge("TEMP", (state.coolant - 40f) / 80f, vfdColor, Modifier.height(tachHeight + 30.dp), if (isOverheating) VfdRed else Color.LightGray)
                         VerticalGauge("BATT", (state.batt - 10f) / 6f, vfdColor, Modifier.height(tachHeight + 30.dp), if (isOvercharging || isLowBattery) VfdRed else Color.LightGray)
                     }
                 }
 
-                // 4. НИЗ - 5 ячеек
+                // НИЗ
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.weight(1f)) {
-                        Text("AVG", color = Color.Gray, fontSize = 8.sp)
-                        InsetBox(modifier = Modifier.fillMaxWidth().height(22.dp)) { Text(state.avgCons, style = textStyle, fontSize = 10.sp) }
-                    }
-                    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.weight(1f)) {
-                        Text("RANGE", color = Color.Gray, fontSize = 8.sp)
-                        InsetBox(modifier = Modifier.fillMaxWidth().height(22.dp)) { Text("${state.range}", style = textStyle, fontSize = 10.sp) }
-                    }
-                    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.weight(1f)) {
-                        Text("TRIP", color = Color.Gray, fontSize = 8.sp)
-                        InsetBox(modifier = Modifier.fillMaxWidth().height(22.dp)) { Text(String.format("%.1f", state.trip), style = textStyle, fontSize = 10.sp) }
-                    }
-                    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.weight(1.3f)) {
-                        Text("ODO", color = Color.Gray, fontSize = 8.sp)
-                        InsetBox(modifier = Modifier.fillMaxWidth().height(22.dp)) { Text("${currentOdo.toInt()}", style = textStyle, fontSize = 10.sp) }
-                    }
-                    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.weight(1f)) {
-                        Text("TIME", color = Color.Gray, fontSize = 8.sp)
-                        InsetBox(modifier = Modifier.fillMaxWidth().height(22.dp)) { Text(state.time, style = textStyle, fontSize = 10.sp) }
-                    }
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.weight(1f)) { Text("AVG", color = Color.Gray, fontSize = 8.sp); InsetBox(modifier = Modifier.fillMaxWidth().height(22.dp)) { Text(state.avgCons, style = textStyle, fontSize = 10.sp) } }
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.weight(1f)) { Text("RANGE", color = Color.Gray, fontSize = 8.sp); InsetBox(modifier = Modifier.fillMaxWidth().height(22.dp)) { Text("${state.range}", style = textStyle, fontSize = 10.sp) } }
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.weight(1f)) { Text("TRIP", color = Color.Gray, fontSize = 8.sp); InsetBox(modifier = Modifier.fillMaxWidth().height(22.dp)) { Text(String.format("%.1f", state.trip), style = textStyle, fontSize = 10.sp) } }
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.weight(1.3f)) { Text("ODO", color = Color.Gray, fontSize = 8.sp); InsetBox(modifier = Modifier.fillMaxWidth().height(22.dp)) { Text("${currentOdo.toInt()}", style = textStyle, fontSize = 10.sp) } }
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.weight(1f)) { Text("TIME", color = Color.Gray, fontSize = 8.sp); InsetBox(modifier = Modifier.fillMaxWidth().height(22.dp)) { Text(state.time, style = textStyle, fontSize = 10.sp) } }
                 }
 
-                // Демо-кнопки
                 if (isDemoMode && !realData.isConnected) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         DemoButton("ХОЛ", mode == "idle") { mode = "idle" }
@@ -413,121 +340,58 @@ fun DashboardScreen() {
         }
     }
 
-    // ===== МОДАЛЬНОЕ ОКНО ЛОГОВ =====
+    // ЛОГ (с версией!)
     if (showLog) {
         val logs by LogManager.logs.collectAsState()
         Dialog(onDismissRequest = { showLog = false }) {
-            Column(
-                modifier = Modifier.fillMaxWidth().height(500.dp)
-                    .background(Color(0xFF111111), RoundedCornerShape(8.dp))
-                    .border(2.dp, VfdGreen, RoundedCornerShape(8.dp))
-                    .padding(12.dp)
-            ) {
-                Text("ЛОГ USB", color = VfdGreen, fontSize = 16.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(bottom = 8.dp))
-
-                Box(
-                    modifier = Modifier.weight(1f).fillMaxWidth()
-                        .background(Color.Black, RoundedCornerShape(4.dp))
-                        .border(1.dp, BorderColor, RoundedCornerShape(4.dp))
-                        .padding(6.dp).verticalScroll(rememberScrollState())
-                ) {
-                    if (logs.isEmpty()) {
-                        Text("Логов пока нет. Нажмите USB.", color = Color.Gray, fontSize = 11.sp)
-                    } else {
-                        Text(logs.joinToString("\n"), color = Color.LightGray, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
-                    }
+            Column(modifier = Modifier.fillMaxWidth().height(500.dp).background(Color(0xFF111111), RoundedCornerShape(8.dp)).border(2.dp, VfdGreen, RoundedCornerShape(8.dp)).padding(12.dp)) {
+                // ЗДЕСЬ ВЕРСИЯ
+                Text(
+                    "ЛОГ USB  v${BuildConfig.VERSION_NAME}",
+                    color = VfdGreen, fontSize = 13.sp, fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(bottom = 8.dp)
+                )
+                Box(modifier = Modifier.weight(1f).fillMaxWidth().background(Color.Black, RoundedCornerShape(4.dp)).border(1.dp, BorderColor, RoundedCornerShape(4.dp)).padding(6.dp).verticalScroll(rememberScrollState())) {
+                    if (logs.isEmpty()) Text("Логов пока нет. Нажмите USB.", color = Color.Gray, fontSize = 11.sp)
+                    else Text(logs.joinToString("\n"), color = Color.LightGray, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
                 }
-
                 Spacer(modifier = Modifier.height(8.dp))
-
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("КОПИР.", color = Color.Black, fontSize = 11.sp, fontWeight = FontWeight.Bold,
-                        modifier = Modifier.weight(1f).background(VfdGreen, RoundedCornerShape(4.dp))
-                            .clickable {
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                cm.setPrimaryClip(ClipData.newPlainText("log", LogManager.getAll()))
-                            }.padding(vertical = 10.dp), textAlign = TextAlign.Center)
-
-                    Text("ОТПРАВИТЬ", color = Color.Black, fontSize = 11.sp, fontWeight = FontWeight.Bold,
-                        modifier = Modifier.weight(1f).background(VfdMain, RoundedCornerShape(4.dp))
-                            .clickable {
-                                val share = Intent(Intent.ACTION_SEND).apply {
-                                    type = "text/plain"
-                                    putExtra(Intent.EXTRA_TEXT, LogManager.getAll())
-                                }
-                                context.startActivity(Intent.createChooser(share, "Отправить лог"))
-                            }.padding(vertical = 10.dp), textAlign = TextAlign.Center)
+                    Text("КОПИР.", color = Color.Black, fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f).background(VfdGreen, RoundedCornerShape(4.dp)).clickable { val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager; cm.setPrimaryClip(ClipData.newPlainText("log", LogManager.getAll())) }.padding(vertical = 10.dp), textAlign = TextAlign.Center)
+                    Text("ОТПРАВИТЬ", color = Color.Black, fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f).background(VfdMain, RoundedCornerShape(4.dp)).clickable { val share = Intent(Intent.ACTION_SEND).apply { type = "text/plain"; putExtra(Intent.EXTRA_TEXT, LogManager.getAll()) }; context.startActivity(Intent.createChooser(share, "Отправить лог")) }.padding(vertical = 10.dp), textAlign = TextAlign.Center)
                 }
-
                 Spacer(modifier = Modifier.height(6.dp))
-
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("ОЧИСТИТЬ", color = Color.Gray, fontSize = 11.sp,
-                        modifier = Modifier.weight(1f).border(1.dp, BorderColor, RoundedCornerShape(4.dp))
-                            .clickable { LogManager.clear() }.padding(vertical = 10.dp), textAlign = TextAlign.Center)
-
-                    Text("ЗАКРЫТЬ", color = Color.Gray, fontSize = 11.sp,
-                        modifier = Modifier.weight(1f).border(1.dp, BorderColor, RoundedCornerShape(4.dp))
-                            .clickable { showLog = false }.padding(vertical = 10.dp), textAlign = TextAlign.Center)
+                    Text("ОЧИСТИТЬ", color = Color.Gray, fontSize = 11.sp, modifier = Modifier.weight(1f).border(1.dp, BorderColor, RoundedCornerShape(4.dp)).clickable { LogManager.clear() }.padding(vertical = 10.dp), textAlign = TextAlign.Center)
+                    Text("ЗАКРЫТЬ", color = Color.Gray, fontSize = 11.sp, modifier = Modifier.weight(1f).border(1.dp, BorderColor, RoundedCornerShape(4.dp)).clickable { showLog = false }.padding(vertical = 10.dp), textAlign = TextAlign.Center)
                 }
             }
         }
     }
 
-    // ===== МОДАЛЬНОЕ ОКНО ДИАГНОСТИКИ =====
+    // ДИАГНОСТИКА
     if (showDiagnostics) {
         Dialog(onDismissRequest = { showDiagnostics = false }) {
             Column(modifier = Modifier.fillMaxWidth().background(Color(0xFF111111), RoundedCornerShape(8.dp)).border(2.dp, VfdMain, RoundedCornerShape(8.dp)).padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Text("ДИАГНОСТИКА (DTC)", color = VfdMain, fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(bottom = 16.dp))
                 Box(modifier = Modifier.fillMaxWidth().height(140.dp).background(Color.Black, RoundedCornerShape(4.dp)).border(1.dp, BorderColor, RoundedCornerShape(4.dp)).padding(8.dp).verticalScroll(rememberScrollState()), contentAlignment = Alignment.Center) {
-                    if (isReadingDtc) {
-                        Text("ОПРОС ЭБУ...", color = VfdMain, fontSize = 16.sp)
-                    } else if (activeDtcCodes.isEmpty() || (activeDtcCodes.size == 1 && activeDtcCodes[0] == "55")) {
-                        Text("ОШИБОК НЕТ (КОД 55)", color = Color.Gray, fontSize = 14.sp)
-                    } else {
-                        Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.Center) {
-                            activeDtcCodes.forEach { code ->
-                                val description = dtcDatabase[code] ?: "Неизвестная ошибка"
-                                Column(modifier = Modifier.padding(vertical = 4.dp)) {
-                                    Text("Код $code", color = VfdRed, fontSize = 16.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
-                                    Text(description, color = Color.LightGray, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
-                                }
+                    if (isReadingDtc) Text("ОПРОС ЭБУ...", color = VfdMain, fontSize = 16.sp)
+                    else if (activeDtcCodes.isEmpty() || (activeDtcCodes.size == 1 && activeDtcCodes[0] == "55")) Text("ОШИБОК НЕТ (КОД 55)", color = Color.Gray, fontSize = 14.sp)
+                    else Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.Center) {
+                        activeDtcCodes.forEach { code ->
+                            val description = dtcDatabase[code] ?: "Неизвестная ошибка"
+                            Column(modifier = Modifier.padding(vertical = 4.dp)) {
+                                Text("Код $code", color = VfdRed, fontSize = 16.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+                                Text(description, color = Color.LightGray, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
                             }
                         }
                     }
                 }
                 Spacer(modifier = Modifier.height(16.dp))
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                    Text("СЧИТАТЬ", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f).background(VfdMain, RoundedCornerShape(4.dp)).clickable {
-                        coroutineScope.launch {
-                            isReadingDtc = true
-                            if (realData.isConnected) {
-                                val codes = consultManager.getDtcCodes()
-                                activeDtcCodes.clear()
-                                if (codes.isEmpty()) {
-                                    activeDtcCodes.add("55")
-                                } else {
-                                    activeDtcCodes.addAll(codes)
-                                }
-                            } else {
-                                delay(1000)
-                                activeDtcCodes.clear()
-                                activeDtcCodes.addAll(listOf("12", "34"))
-                            }
-                            isReadingDtc = false
-                        }
-                    }.padding(vertical = 10.dp), textAlign = TextAlign.Center)
-
+                    Text("СЧИТАТЬ", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f).background(VfdMain, RoundedCornerShape(4.dp)).clickable { coroutineScope.launch { isReadingDtc = true; if (realData.isConnected) { val codes = consultManager.getDtcCodes(); activeDtcCodes.clear(); if (codes.isEmpty()) activeDtcCodes.add("55") else activeDtcCodes.addAll(codes) } else { delay(1000); activeDtcCodes.clear(); activeDtcCodes.addAll(listOf("12", "34")) }; isReadingDtc = false } }.padding(vertical = 10.dp), textAlign = TextAlign.Center)
                     Spacer(modifier = Modifier.width(8.dp))
-
-                    Text("СБРОСИТЬ", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f).background(VfdRed, RoundedCornerShape(4.dp)).clickable {
-                        coroutineScope.launch {
-                            if (realData.isConnected) {
-                                consultManager.clearDtcCodes()
-                            }
-                            activeDtcCodes.clear()
-                        }
-                    }.padding(vertical = 10.dp), textAlign = TextAlign.Center)
+                    Text("СБРОСИТЬ", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f).background(VfdRed, RoundedCornerShape(4.dp)).clickable { coroutineScope.launch { if (realData.isConnected) consultManager.clearDtcCodes(); activeDtcCodes.clear() } }.padding(vertical = 10.dp), textAlign = TextAlign.Center)
                 }
                 Spacer(modifier = Modifier.height(8.dp))
                 Text("ЗАКРЫТЬ", color = Color.Gray, fontSize = 12.sp, modifier = Modifier.fillMaxWidth().border(1.dp, BorderColor, RoundedCornerShape(4.dp)).clickable { showDiagnostics = false }.padding(vertical = 10.dp), textAlign = TextAlign.Center)
@@ -535,19 +399,14 @@ fun DashboardScreen() {
         }
     }
 
-    // ===== МОДАЛЬНОЕ ОКНО НАСТРОЕК =====
+    // НАСТРОЙКИ
     if (showSettings) {
         Dialog(onDismissRequest = { showSettings = false }) {
             Column(modifier = Modifier.fillMaxWidth().background(Color(0xFF111111), RoundedCornerShape(8.dp)).border(2.dp, VfdMain, RoundedCornerShape(8.dp)).padding(16.dp).verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally) {
                 Text("НАСТРОЙКИ", color = VfdMain, fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(bottom = 16.dp))
-
                 SettingsSection("ПРОБЕГ МАШИНЫ") {
-                    SettingsField("Текущий пробег (км)", currentOdo) { newVal ->
-                        currentOdo = newVal
-                        prefs.edit().putFloat("savedOdo", newVal).apply()
-                    }
+                    SettingsField("Текущий пробег (км)", currentOdo) { newVal -> currentOdo = newVal; prefs.edit().putFloat("savedOdo", newVal).apply() }
                 }
-
                 SettingsSection("ТОПЛИВО") {
                     SettingsField("Объем бака (л)", settings.tankCapacity) { newVal -> settings = settings.copy(tankCapacity = newVal); prefs.edit().putFloat("tank", newVal).apply() }
                     SettingsField("Текущий остаток (л)", currentFuel) { newVal -> currentFuel = newVal; prefs.edit().putFloat("currentFuel", newVal).apply() }
@@ -571,8 +430,6 @@ fun DashboardScreen() {
         }
     }
 }
-
-// --- ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ И КОМПОНЕНТЫ ---
 
 fun calculateGear(speed: Float, rpm: Float, settings: AppSettings): String {
     if (speed < 2f) return "N"

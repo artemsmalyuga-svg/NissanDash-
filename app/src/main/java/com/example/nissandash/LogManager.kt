@@ -11,7 +11,7 @@ object LogManager {
     fun log(tag: String, msg: String) {
         val time = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date())
         val line = "[$time] $msg"
-        Log.d(tag, msg) // Дублируем в Logcat (если пригодится)
+        Log.d(tag, msg)
         _logs.value = (_logs.value + line).takeLast(300)
     }
 
@@ -21,4 +21,3 @@ object LogManager {
 
     fun getAll(): String = _logs.value.joinToString("\n")
 }
-
