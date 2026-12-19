@@ -9,6 +9,8 @@ import com.hoho.android.usbserial.driver.UsbSerialProber
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 data class RealData(
     val rpm: Float = 0f,
@@ -24,6 +26,7 @@ class ConsultManager(private val context: Context) {
     private val _data = MutableStateFlow(RealData())
     val data: StateFlow<RealData> = _data
     private val TAG = "ConsultUSB"
+    private val portMutex = Mutex()
 
     fun connect(onResult: (Boolean) -> Unit) {
         val usbManager = context.getSystemService(Context.USB_SERVICE) as UsbManager
@@ -92,29 +95,35 @@ class ConsultManager(private val context: Context) {
     }
 
     private suspend fun startPolling() {
-        LogManager.log(TAG, "Запущен опрос (быстрый режим)...")
+        LogManager.log(TAG, "Запущен опрос...")
         var counter = 0
         while (scope.isActive && _data.value.isConnected) {
             try {
-                val rpmHigh = readRegister(0x00)
-                val rpmLow = readRegister(0x01)
-                val speedRaw = readRegister(0x0B)
-                val tempRaw = readRegister(0x08)
-                val battRaw = readRegister(0x0C)
+                portMutex.withLock {
+                    val rpmHigh = readRegister(0x00)
+                    delay(50)
+                    val rpmLow = readRegister(0x01)
+                    delay(50)
+                    val speedRaw = readRegister(0x0B)
+                    delay(50)
+                    val tempRaw = readRegister(0x08)
+                    delay(50)
+                    val battRaw = readRegister(0x0C)
+                    delay(50)
 
-                val rpm = ((rpmHigh shl 8) or rpmLow) * 12.5f
-                val speed = speedRaw * 2f
-                val temp = (tempRaw - 50).toFloat()
-                val batt = (battRaw * 80) / 1000f
+                    val rpm = ((rpmHigh shl 8) or rpmLow) * 12.5f
+                    val speed = speedRaw * 2f
+                    val temp = (tempRaw - 50).toFloat()
+                    val batt = (battRaw * 80) / 1000f
 
-                _data.value = RealData(rpm, speed, temp, batt, isConnected = true)
+                    _data.value = RealData(rpm, speed, temp, batt, isConnected = true)
 
-                counter++
-                if (counter % 10 == 0) {
-                    LogManager.log(TAG, "Данные: RPM=$rpm, Speed=$speed, Temp=$temp, Batt=$batt")
+                    counter++
+                    if (counter % 10 == 0) {
+                        LogManager.log(TAG, "Данные: RPM=$rpm, Speed=$speed, Temp=$temp, Batt=$batt")
+                    }
                 }
-
-                delay(30)
+                delay(50)
             } catch (e: Exception) {
                 LogManager.log(TAG, "Ошибка опроса: ${e.message}")
                 _data.value = _data.value.copy(isConnected = false)
@@ -123,17 +132,26 @@ class ConsultManager(private val context: Context) {
         }
     }
 
+    // Must be called inside portMutex.withLock
     private fun readRegister(register: Int): Int {
         val p = port ?: return 0
         try {
-            // Сбрасываем возможные остатки с коротким таймаутом
+            // Drain
             try { p.read(ByteArray(64), 5) } catch (e: Exception) {}
 
             val cmd = byteArrayOf(0x5A.toByte(), register.toByte(), 0xF0.toByte())
             p.write(cmd, 200)
+            Thread.sleep(20)
 
             val buf = ByteArray(64)
-            val n = p.read(buf, 50)
+            val n = p.read(buf, 80)
+
+            // STOP stream after each read — критично для ЭБУ
+            try {
+                p.write(byteArrayOf(0x30.toByte()), 100)
+                Thread.sleep(10)
+                try { p.read(ByteArray(64), 30) } catch (e: Exception) {}
+            } catch (e: Exception) {}
 
             if (n >= 3) {
                 for (i in 0 until n - 2) {
@@ -142,84 +160,103 @@ class ConsultManager(private val context: Context) {
                     }
                 }
             }
-        } catch (e: Exception) {
-            // Тихо игнорируем таймауты
-        }
+        } catch (e: Exception) {}
         return 0
     }
 
-    suspend fun getDtcCodes(): List<String> = withContext(Dispatchers.IO) {
-        val p = port ?: return@withContext emptyList()
+    // Must be called inside portMutex.withLock
+    private fun sendStopAndDrain() {
+        val p = port ?: return
         try {
-            // Очистка буфера
-            try { p.read(ByteArray(64), 5) } catch (e: Exception) {}
+            p.write(byteArrayOf(0x30.toByte()), 200)
+            Thread.sleep(20)
+            try { p.read(ByteArray(64), 100) } catch (e: Exception) {}
+        } catch (e: Exception) {}
+    }
 
-            LogManager.log(TAG, "-> Запрос DTC (D1 F0)")
-            p.write(byteArrayOf(0xD1.toByte(), 0xF0.toByte()), 500)
-            delay(100)
+    suspend fun getDtcCodes(): List<String> = withContext(Dispatchers.IO) {
+        portMutex.withLock {
+            val p = port ?: return@withLock emptyList()
+            try {
+                // Сброс состояния ЭБУ перед DTC
+                sendStopAndDrain()
+                delay(200)
+                try { p.read(ByteArray(64), 100) } catch (e: Exception) {}
 
-            val response = ByteArray(128)
-            val n = p.read(response, 500)
+                LogManager.log(TAG, "-> Запрос DTC (D1 F0)")
+                p.write(byteArrayOf(0xD1.toByte(), 0xF0.toByte()), 500)
+                delay(300)
 
-            if (n > 0) {
-                val data = response.copyOf(n)
-                LogManager.log(TAG, "<- DTC ($n б): ${bytesToHex(data)}")
+                val response = ByteArray(128)
+                val n = p.read(response, 1000)
 
-                // Ищем старт фрейма FF
-                var startIndex = -1
-                for (i in 0 until n) {
-                    if (data[i] == 0xFF.toByte()) {
-                        startIndex = i
-                        break
-                    }
-                }
+                // Стоп после DTC
+                try { p.write(byteArrayOf(0x30.toByte()), 200) } catch (e: Exception) {}
 
-                if (startIndex != -1 && startIndex + 1 < n) {
-                    val count = data[startIndex + 1].toInt() and 0xFF
-                    val payloadStart = startIndex + 2
+                if (n > 0) {
+                    val data = response.copyOf(n)
+                    LogManager.log(TAG, "<- DTC ($n б): ${bytesToHex(data)}")
 
-                    if (payloadStart + count <= n) {
-                        val payload = data.copyOfRange(payloadStart, payloadStart + count)
-
-                        // Код 55 = ошибок нет
-                        if (payload.isNotEmpty() && payload[0] == 0x55.toByte()) {
-                            return@withContext listOf("55")
+                    // Ищем старт фрейма FF
+                    var startIndex = -1
+                    for (i in 0 until n) {
+                        if (data[i] == 0xFF.toByte()) {
+                            startIndex = i
+                            break
                         }
-
-                        // Иначе каждый байт — код ошибки
-                        val codes = mutableListOf<String>()
-                        for (b in payload) {
-                            codes.add(String.format("%02X", b.toInt() and 0xFF))
-                        }
-                        return@withContext if (codes.isEmpty()) listOf("55") else codes
                     }
-                }
 
-                LogManager.log(TAG, "DTC: не удалось разобрать фрейм")
-            } else {
-                LogManager.log(TAG, "DTC: нет ответа")
+                    if (startIndex != -1 && startIndex + 1 < n) {
+                        val count = data[startIndex + 1].toInt() and 0xFF
+                        val payloadStart = startIndex + 2
+                        if (payloadStart + count <= n) {
+                            val payload = data.copyOfRange(payloadStart, payloadStart + count)
+
+                            // Код 55 = ошибок нет
+                            if (payload.isNotEmpty() && payload[0] == 0x55.toByte()) {
+                                return@withLock listOf("55")
+                            }
+
+                            // Иначе каждый байт — код ошибки
+                            val codes = mutableListOf<String>()
+                            for (b in payload) {
+                                codes.add(String.format("%02X", b.toInt() and 0xFF))
+                            }
+                            return@withLock if (codes.isEmpty()) listOf("55") else codes
+                        }
+                    }
+                    LogManager.log(TAG, "DTC: не удалось разобрать фрейм")
+                } else {
+                    LogManager.log(TAG, "DTC: нет ответа")
+                }
+            } catch (e: Exception) {
+                LogManager.log(TAG, "Ошибка DTC: ${e.message}")
             }
-        } catch (e: Exception) {
-            LogManager.log(TAG, "Ошибка DTC: ${e.message}")
+            return@withLock emptyList()
         }
-        return@withContext emptyList()
     }
 
     suspend fun clearDtcCodes(): Boolean = withContext(Dispatchers.IO) {
-        val p = port ?: return@withContext false
-        try {
-            try { p.read(ByteArray(64), 5) } catch (e: Exception) {}
+        portMutex.withLock {
+            val p = port ?: return@withLock false
+            try {
+                sendStopAndDrain()
+                delay(200)
+                try { p.read(ByteArray(64), 100) } catch (e: Exception) {}
 
-            LogManager.log(TAG, "-> Сброс DTC (C1 F0)")
-            p.write(byteArrayOf(0xC1.toByte(), 0xF0.toByte()), 500)
-            delay(100)
-            p.read(ByteArray(64), 300)
-            LogManager.log(TAG, "DTC сброшены")
-            return@withContext true
-        } catch (e: Exception) {
-            LogManager.log(TAG, "Ошибка сброса DTC: ${e.message}")
+                LogManager.log(TAG, "-> Сброс DTC (C1 F0)")
+                p.write(byteArrayOf(0xC1.toByte(), 0xF0.toByte()), 500)
+                delay(300)
+                p.read(ByteArray(64), 500)
+                sendStopAndDrain()
+
+                LogManager.log(TAG, "DTC сброшены")
+                return@withLock true
+            } catch (e: Exception) {
+                LogManager.log(TAG, "Ошибка сброса DTC: ${e.message}")
+            }
+            return@withLock false
         }
-        return@withContext false
     }
 
     private fun bytesToHex(bytes: ByteArray): String {
