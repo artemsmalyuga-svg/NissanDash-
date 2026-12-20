@@ -1,4 +1,4 @@
-# Скомпилированные файлы и кэш
+﻿# Android / Gradle
 *.iml
 .gradle/
 /local.properties
@@ -8,10 +8,14 @@
 /captures/
 .externalNativeBuild
 .cxx
+
+# Build outputs
 *.apk
 *.aab
+
+# Signing keys (never commit)
 *.keystore
 *.jks
 
-# Файлы, связанные с Google Services (если используются)
+# Firebase / Google services
 google-services.json
