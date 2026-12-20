@@ -133,7 +133,7 @@ class ConsultManager(private val context: Context) {
         val response = readAvailable(p, firstTimeoutMs = 700, idleTimeoutMs = 120, maxBytes = 128)
         if (response.isEmpty()) {
             LogManager.log(tag, "<- INIT timeout (no data)")
-            return@withLock false
+            return@withContext false
         }
         LogManager.log(tag, "<- INIT (${response.size}b): ${bytesToHex(response)}")
 
@@ -204,6 +204,9 @@ class ConsultManager(private val context: Context) {
         }
     }
 
+    private val loggedRegisters = mutableSetOf<Int>()
+    private var rawLogAtMs = 0L
+
     private suspend fun readRegister(register: Int): Int = portMutex.withLock {
         val p = port ?: return@withLock 0
         val cmd = byteArrayOf(0x5A.toByte(), register.toByte())
@@ -213,39 +216,25 @@ class ConsultManager(private val context: Context) {
         if (response.isEmpty()) return@withLock 0
 
         val value = parseRegisterResponse(register, response)
-        if (value == null) {
-            LogManager.log(tag, "Reg 0x${register.toHex()}: unexpected response (${response.size}b) ${bytesToHex(response)}")
-            return@withLock 0
+
+        // Log each register once on first poll, then rarely (throttled by time)
+        val now = System.currentTimeMillis()
+        if (loggedRegisters.add(register) || now - rawLogAtMs > 3000L) {
+            rawLogAtMs = now
+            LogManager.log(tag, "Reg 0x${register.toHex()} raw (${response.size}b): ${bytesToHex(response)} -> $value")
         }
         return@withLock value
     }
-    private fun parseRegisterResponse(register: Int, bytes: ByteArray): Int? {
-        val b = bytes.map { it.toInt() and 0xFF }
-        if (b.isEmpty()) return null
-
-        // Common Consult reply: [FF, FF, <reg>, <value>] or [FF, <reg>, <value>]
-        for (i in 0 until b.size - 2) {
-            val v = b[i]
-            val r = b[i + 1]
-            val value = b[i + 2]
-            val isPrefix = (v == 0xFF || v == 0x00 || v == 0x5A)
-            if (isPrefix && r == (register and 0xFF)) return value
+    private fun parseRegisterResponse(register: Int, bytes: ByteArray): Int {
+        if (bytes.isEmpty()) return 0
+        // Consult 1 answers to 0x5A <reg> are typically 3 bytes: [status/status, <reg?>, <value>]
+        // Observed INIT reply: 00 00 10 -> payload is the 3rd byte (index 2), like original code.
+        return when {
+            bytes.size >= 3 -> bytes[2].toInt() and 0xFF
+            bytes.size == 2 -> bytes[1].toInt() and 0xFF
+            else -> bytes[0].toInt() and 0xFF
         }
-
-        // Some adapters may echo command [5A, reg, value, ...]
-        for (i in 0 until b.size - 2) {
-            if (b[i] == 0x5A && b[i + 1] == (register and 0xFF)) return b[i + 2]
-        }
-
-        // Fallbacks observed in simple adapters
-        if (b.size == 1) return b[0]
-        if (b.size == 2) return b[1]
-        if (b[0] == (register and 0xFF) && b.size >= 2) return b[1]
-
-        // Last resort: last byte often carries payload when echo/noise present
-        return b.last()
     }
-
     suspend fun getDtcCodes(): List<String> = portMutex.withLock {
         val p = port ?: return@withLock emptyList()
         try {
@@ -316,7 +305,7 @@ class ConsultManager(private val context: Context) {
         while (out.size < maxBytes) {
             val toRead = minOf(readBuffer.size, maxBytes - out.size)
             val n = try {
-                p.read(readBuffer, timeout, toRead)
+                p.read(readBuffer, toRead, timeout)
             } catch (_: Exception) {
                 break
             }
