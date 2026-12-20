@@ -203,11 +203,11 @@ fun DashboardScreen() {
         }
     }
 
-    // Главный цикл обновления UI/демо
+    // Главный цикл обновления UI/демо (60 fps для плавной анимации стрелок/значений)
     LaunchedEffect(Unit) {
         var phase = 0f
         var sessionDist = 0f
-        var frameCounter = 0
+        var saveCounter = 0
         var demoTemp = 40f
         var demoBatt = 12.0f
         var fuel = latestFuel
@@ -215,12 +215,18 @@ fun DashboardScreen() {
         var trip = latestState.trip
         var avgText = latestState.avgCons
         var rangeVal = latestState.range
+        var lastFrameNs = 0L
 
         while (true) {
-            delay(50)
-            val dt = 0.05f
+            val frameNs = withFrameNanos { it }
+            if (lastFrameNs == 0L) {
+                lastFrameNs = frameNs
+                continue
+            }
+            val dt = ((frameNs - lastFrameNs).coerceAtMost(50_000_000L)) / 1_000_000_000f
+            lastFrameNs = frameNs
             phase += dt
-            frameCounter++
+            saveCounter++
 
             val nowStr = dateFormat.format(Date())
             val currentDate = nowStr.substring(0, 10)
@@ -336,8 +342,8 @@ fun DashboardScreen() {
                 state = latestState.copy(time = currentTime, trip = trip, avgCons = avgText, range = rangeVal)
             }
 
-            // Сохраняем ODO/топливо периодически
-            if (frameCounter % 20 == 0) {
+            // Сохраняем ODO/топливо периодически (~раз в секунду при 60 fps)
+            if (saveCounter % 60 == 0) {
                 currentFuel = fuel
                 currentOdo = odo
                 prefs.edit()
@@ -1089,3 +1095,5 @@ fun DemoButton(text: String, isActive: Boolean, onClick: () -> Unit) {
             .padding(horizontal = 12.dp, vertical = 6.dp)
     )
 }
+
+

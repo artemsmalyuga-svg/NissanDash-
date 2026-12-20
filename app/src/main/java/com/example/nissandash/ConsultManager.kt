@@ -1,4 +1,4 @@
-﻿package com.example.nissandash
+package com.example.nissandash
 
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
@@ -12,6 +12,8 @@ import com.hoho.android.usbserial.driver.UsbSerialProber
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlin.math.abs
 
 data class RealData(
@@ -25,7 +27,8 @@ data class RealData(
 class ConsultManager(private val context: Context) {
     private val appContext = context.applicationContext
     private var port: UsbSerialPort? = null
-    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val ioDispatcher = Dispatchers.IO.limitedParallelism(1)
+    private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
     private val _data = MutableStateFlow(RealData())
     val data: StateFlow<RealData> = _data
 
@@ -33,6 +36,8 @@ class ConsultManager(private val context: Context) {
     private val actionUsbPermission = "com.example.nissandash.USB_PERMISSION"
     private var permissionReceiverRegistered = false
     private var pendingConnectCallback: ((Boolean) -> Unit)? = null
+    private val readBuffer = ByteArray(256)
+    private val portMutex = Mutex()
 
     private val permissionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -128,7 +133,7 @@ class ConsultManager(private val context: Context) {
         val response = readAvailable(p, firstTimeoutMs = 700, idleTimeoutMs = 120, maxBytes = 128)
         if (response.isEmpty()) {
             LogManager.log(tag, "<- INIT timeout (no data)")
-            return@withContext false
+            return@withLock false
         }
         LogManager.log(tag, "<- INIT (${response.size}b): ${bytesToHex(response)}")
 
@@ -138,21 +143,38 @@ class ConsultManager(private val context: Context) {
 
     private fun startPolling() {
         LogManager.log(tag, "Polling started")
-        scope.launch {
+        scope.launch(ioDispatcher) {
+            // Round-robin polling (Consult 1 is request/response, no continuous stream)
+            val pollOrder = intArrayOf(0x00, 0x01, 0x0B, 0x08, 0x0C)
+            var pollIndex = 0
+            var rpmHigh = 0
+            var rpmLow = 0
+            var speedRaw = 0
+            var tempRaw = 0
+            var battRaw = 0
+            var lastUiEmitMs = 0L
+            var lastErrorLogMs = 0L
+
             while (isActive && _data.value.isConnected) {
+                val loopStart = System.currentTimeMillis()
                 try {
-                    val rpmHigh = readRegister(0x00)
-                    val rpmLow = readRegister(0x01)
-                    val speedRaw = readRegister(0x0B)
-                    val tempRaw = readRegister(0x08)
-                    val battRaw = readRegister(0x0C)
+                    when (pollOrder[pollIndex]) {
+                        0x00 -> rpmHigh = readRegister(0x00)
+                        0x01 -> rpmLow = readRegister(0x01)
+                        0x0B -> speedRaw = readRegister(0x0B)
+                        0x08 -> tempRaw = readRegister(0x08)
+                        0x0C -> battRaw = readRegister(0x0C)
+                    }
+                    pollIndex = (pollIndex + 1) % pollOrder.size
 
-                    val rpm = ((rpmHigh shl 8) or rpmLow) * 12.5f
-                    val speed = speedRaw * 2f
-                    val coolant = (tempRaw - 50).toFloat()
-                    val batt = (battRaw * 80) / 1000f
+                    val now = System.currentTimeMillis()
+                    // Emit latest snapshot at ~20 Hz (UI animates to 60 fps separately)
+                    if (now - lastUiEmitMs >= 50L) {
+                        val rpm = ((rpmHigh shl 8) or rpmLow) * 12.5f
+                        val speed = speedRaw * 2f
+                        val coolant = (tempRaw - 50).toFloat()
+                        val batt = (battRaw * 80) / 1000f
 
-                    if (_data.value.isConnected) {
                         _data.value = RealData(
                             rpm = rpm.coerceAtLeast(0f),
                             speed = speed.coerceAtLeast(0f),
@@ -160,10 +182,19 @@ class ConsultManager(private val context: Context) {
                             batt = batt,
                             isConnected = true
                         )
+                        lastUiEmitMs = now
                     }
-                    delay(100)
+
+                    // Small pacing to avoid hammering adapter/ECU; tune with real hardware.
+                    val elapsed = System.currentTimeMillis() - loopStart
+                    val targetStepMs = 12L
+                    if (elapsed < targetStepMs) delay(targetStepMs - elapsed)
                 } catch (e: Exception) {
-                    LogManager.log(tag, "Polling error: ${e.message}")
+                    val now = System.currentTimeMillis()
+                    if (now - lastErrorLogMs > 1000L) {
+                        LogManager.log(tag, "Polling error: ")
+                        lastErrorLogMs = now
+                    }
                     _data.value = _data.value.copy(isConnected = false)
                     disconnectPortOnly()
                     break
@@ -173,22 +204,21 @@ class ConsultManager(private val context: Context) {
         }
     }
 
-    private fun readRegister(register: Int): Int {
-        val p = port ?: return 0
+    private suspend fun readRegister(register: Int): Int = portMutex.withLock {
+        val p = port ?: return@withLock 0
         val cmd = byteArrayOf(0x5A.toByte(), register.toByte())
 
         p.write(cmd, 500)
         val response = readAvailable(p, firstTimeoutMs = 250, idleTimeoutMs = 60, maxBytes = 64)
-        if (response.isEmpty()) return 0
+        if (response.isEmpty()) return@withLock 0
 
         val value = parseRegisterResponse(register, response)
         if (value == null) {
             LogManager.log(tag, "Reg 0x${register.toHex()}: unexpected response (${response.size}b) ${bytesToHex(response)}")
-            return 0
+            return@withLock 0
         }
-        return value
+        return@withLock value
     }
-
     private fun parseRegisterResponse(register: Int, bytes: ByteArray): Int? {
         val b = bytes.map { it.toInt() and 0xFF }
         if (b.isEmpty()) return null
@@ -216,8 +246,8 @@ class ConsultManager(private val context: Context) {
         return b.last()
     }
 
-    suspend fun getDtcCodes(): List<String> = withContext(Dispatchers.IO) {
-        val p = port ?: return@withContext emptyList()
+    suspend fun getDtcCodes(): List<String> = portMutex.withLock {
+        val p = port ?: return@withLock emptyList()
         try {
             val cmd = byteArrayOf(0xD1.toByte()) // Consult DTC read command (common variant)
             LogManager.log(tag, "-> DTC ${bytesToHex(cmd)}")
@@ -227,7 +257,7 @@ class ConsultManager(private val context: Context) {
             val response = readAvailable(p, firstTimeoutMs = 700, idleTimeoutMs = 120, maxBytes = 256)
             if (response.isEmpty()) {
                 LogManager.log(tag, "<- DTC timeout")
-                return@withContext emptyList()
+                return@withLock emptyList()
             }
             LogManager.log(tag, "<- DTC (${response.size}b): ${bytesToHex(response)}")
 
@@ -254,8 +284,8 @@ class ConsultManager(private val context: Context) {
         return result.distinct()
     }
 
-    suspend fun clearDtcCodes(): Boolean = withContext(Dispatchers.IO) {
-        val p = port ?: return@withContext false
+    suspend fun clearDtcCodes(): Boolean = portMutex.withLock {
+        val p = port ?: return@withLock false
         try {
             val cmd = byteArrayOf(0xC1.toByte()) // Consult DTC clear command (common variant)
             LogManager.log(tag, "-> DTC CLEAR ${bytesToHex(cmd)}")
@@ -280,19 +310,18 @@ class ConsultManager(private val context: Context) {
         idleTimeoutMs: Int,
         maxBytes: Int
     ): ByteArray {
-        val buffer = ByteArray(256)
-        val out = ArrayList<Byte>(64)
+        val out = ArrayList<Byte>(minOf(maxBytes, 64))
         var timeout = firstTimeoutMs
 
         while (out.size < maxBytes) {
-            val toRead = minOf(buffer.size, maxBytes - out.size)
+            val toRead = minOf(readBuffer.size, maxBytes - out.size)
             val n = try {
-                p.read(buffer, timeout)
+                p.read(readBuffer, timeout, toRead)
             } catch (_: Exception) {
                 break
             }
             if (n > 0) {
-                for (i in 0 until n) out.add(buffer[i])
+                for (i in 0 until n) out.add(readBuffer[i])
                 timeout = idleTimeoutMs
             } else {
                 break
@@ -348,3 +377,9 @@ class ConsultManager(private val context: Context) {
 
     private fun Int.toHex(): String = String.format("%02X", this and 0xFF)
 }
+
+
+
+
+
+
