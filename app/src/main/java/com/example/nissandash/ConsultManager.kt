@@ -1,14 +1,18 @@
-package com.example.nissandash
+﻿package com.example.nissandash
 
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.hardware.usb.UsbManager
+import android.os.Build
 import com.hoho.android.usbserial.driver.UsbSerialPort
 import com.hoho.android.usbserial.driver.UsbSerialProber
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlin.math.abs
 
 data class RealData(
     val rpm: Float = 0f,
@@ -19,104 +23,153 @@ data class RealData(
 )
 
 class ConsultManager(private val context: Context) {
+    private val appContext = context.applicationContext
     private var port: UsbSerialPort? = null
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val _data = MutableStateFlow(RealData())
     val data: StateFlow<RealData> = _data
-    private val TAG = "ConsultUSB"
+
+    private val tag = "ConsultUSB"
+    private val actionUsbPermission = "com.example.nissandash.USB_PERMISSION"
+    private var permissionReceiverRegistered = false
+    private var pendingConnectCallback: ((Boolean) -> Unit)? = null
+
+    private val permissionReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != actionUsbPermission) return
+            val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
+            val callback = pendingConnectCallback
+            pendingConnectCallback = null
+            if (granted) {
+                LogManager.log(tag, "USB permission granted, retrying connection")
+                connectInternal(callback ?: {})
+            } else {
+                LogManager.log(tag, "USB permission denied")
+                callback?.invoke(false)
+            }
+        }
+    }
 
     fun connect(onResult: (Boolean) -> Unit) {
-        val usbManager = context.getSystemService(Context.USB_SERVICE) as UsbManager
-        val drivers = UsbSerialProber.getDefaultProber().findAllDrivers(usbManager)
+        connectInternal(onResult)
+    }
 
-        LogManager.log(TAG, "Найдено USB-устройств: ${drivers.size}")
+    private fun connectInternal(onResult: (Boolean) -> Unit) {
+        ensureReceiverRegistered()
+
+        val usbManager = appContext.getSystemService(Context.USB_SERVICE) as UsbManager
+        val drivers = UsbSerialProber.getDefaultProber().findAllDrivers(usbManager)
+        LogManager.log(tag, "USB drivers found: ${drivers.size}")
+
         if (drivers.isEmpty()) {
-            LogManager.log(TAG, "ОШИБКА: USB-адаптер не найден! Проверьте OTG.")
+            LogManager.log(tag, "No USB serial device found. Check cable/OTG.")
             onResult(false)
             return
         }
 
         val driver = drivers[0]
         val device = driver.device
-        LogManager.log(TAG, "Устройство: ${device.deviceName}, VID:${device.vendorId} PID:${device.productId}")
+        LogManager.log(tag, "Device: ${device.deviceName} VID:${device.vendorId} PID:${device.productId}")
 
         if (!usbManager.hasPermission(device)) {
-            LogManager.log(TAG, "Нет разрешения на USB. Запрашиваем у пользователя...")
-            val intent = PendingIntent.getBroadcast(context, 0, Intent("com.example.nissandash.USB_PERMISSION"), PendingIntent.FLAG_IMMUTABLE)
+            LogManager.log(tag, "Requesting USB permission...")
+            pendingConnectCallback = onResult
+            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
+            val intent = PendingIntent.getBroadcast(appContext, 0, Intent(actionUsbPermission), flags)
             usbManager.requestPermission(device, intent)
-            onResult(false)
             return
         }
 
         scope.launch {
             try {
-                LogManager.log(TAG, "Открываем порт...")
-                val connection = usbManager.openDevice(device)
-                port = driver.ports[0]
-                port?.open(connection)
-                port?.setParameters(9600, 8, UsbSerialPort.STOPBITS_1, UsbSerialPort.PARITY_NONE)
-                LogManager.log(TAG, "Порт открыт (9600, 8-N-1)")
+                disconnectPortOnly()
+                LogManager.log(tag, "Opening USB port...")
+                val connection = usbManager.openDevice(device) ?: run {
+                    LogManager.log(tag, "openDevice() returned null")
+                    withContext(Dispatchers.Main) { onResult(false) }
+                    return@launch
+                }
 
-                if (initEcu()) {
-                    LogManager.log(TAG, "Инициализация УСПЕШНА (0x10)")
+                val serialPort = driver.ports[0]
+                serialPort.open(connection)
+                serialPort.setParameters(9600, 8, UsbSerialPort.STOPBITS_1, UsbSerialPort.PARITY_NONE)
+                serialPort.dtr = true
+                serialPort.rts = true
+                runCatching { serialPort.purgeHwBuffers(true, true) }
+                port = serialPort
+                LogManager.log(tag, "Port opened (9600 8N1)")
+
+                if (initEcu(serialPort)) {
+                    LogManager.log(tag, "ECU init OK")
                     _data.value = _data.value.copy(isConnected = true)
-                    onResult(true)
+                    withContext(Dispatchers.Main) { onResult(true) }
                     startPolling()
                 } else {
-                    LogManager.log(TAG, "ОШИБКА: ЭБУ не прислал 0x10")
-                    onResult(false)
+                    LogManager.log(tag, "ECU init failed (no valid response)")
+                    disconnectPortOnly()
+                    _data.value = _data.value.copy(isConnected = false)
+                    withContext(Dispatchers.Main) { onResult(false) }
                 }
             } catch (e: Exception) {
-                LogManager.log(TAG, "КРИТИЧЕСКАЯ ОШИБКА: ${e.message}")
-                onResult(false)
+                LogManager.log(tag, "Connect error: ${e.message}")
+                disconnectPortOnly()
+                _data.value = _data.value.copy(isConnected = false)
+                withContext(Dispatchers.Main) { onResult(false) }
             }
         }
     }
 
-    private suspend fun initEcu(): Boolean {
-        val p = port ?: return false
+    private suspend fun initEcu(p: UsbSerialPort): Boolean = withContext(Dispatchers.IO) {
         val initCmd = byteArrayOf(0xFF.toByte(), 0xFF.toByte(), 0xEF.toByte())
-        LogManager.log(TAG, "-> Инициализация: ${bytesToHex(initCmd)}")
+        LogManager.log(tag, "-> INIT ${bytesToHex(initCmd)}")
         p.write(initCmd, 1000)
         delay(200)
 
-        // Буфер 64 байта (требование FTDI)
-        val buf = ByteArray(64)
-        val n = p.read(buf, 500)
-
-        if (n > 0) {
-            val data = buf.copyOf(n)
-            LogManager.log(TAG, "<- Ответ (${n}б): ${bytesToHex(data)}")
-            // Ищем байт 0x10 в ответе (может быть не первым, если есть эхо)
-            return data.any { it == 0x10.toByte() }
-        } else {
-            LogManager.log(TAG, "<- Ответ: НЕТ (Timeout)")
-            return false
+        val response = readAvailable(p, firstTimeoutMs = 700, idleTimeoutMs = 120, maxBytes = 128)
+        if (response.isEmpty()) {
+            LogManager.log(tag, "<- INIT timeout (no data)")
+            return@withContext false
         }
+        LogManager.log(tag, "<- INIT (${response.size}b): ${bytesToHex(response)}")
+
+        // Accept common patterns: 0x10 (ack) or echoed bytes containing 0x10.
+        response.any { (it.toInt() and 0xFF) == 0x10 }
     }
 
-    private suspend fun startPolling() {
-        LogManager.log(TAG, "Запущен опрос данных...")
-        while (scope.isActive && _data.value.isConnected) {
-            try {
-                val rpmHigh = readRegister(0x00)
-                val rpmLow = readRegister(0x01)
-                val speedRaw = readRegister(0x0B)
-                val tempRaw = readRegister(0x08)
-                val battRaw = readRegister(0x0C)
+    private fun startPolling() {
+        LogManager.log(tag, "Polling started")
+        scope.launch {
+            while (isActive && _data.value.isConnected) {
+                try {
+                    val rpmHigh = readRegister(0x00)
+                    val rpmLow = readRegister(0x01)
+                    val speedRaw = readRegister(0x0B)
+                    val tempRaw = readRegister(0x08)
+                    val battRaw = readRegister(0x0C)
 
-                val rpm = ((rpmHigh shl 8) or rpmLow) * 12.5f
-                val speed = speedRaw * 2f
-                val temp = (tempRaw - 50).toFloat()
-                val batt = (battRaw * 80) / 1000f
+                    val rpm = ((rpmHigh shl 8) or rpmLow) * 12.5f
+                    val speed = speedRaw * 2f
+                    val coolant = (tempRaw - 50).toFloat()
+                    val batt = (battRaw * 80) / 1000f
 
-                _data.value = RealData(rpm, speed, temp, batt, isConnected = true)
-                delay(100)
-            } catch (e: Exception) {
-                LogManager.log(TAG, "Ошибка опроса: ${e.message}")
-                _data.value = _data.value.copy(isConnected = false)
-                break
+                    if (_data.value.isConnected) {
+                        _data.value = RealData(
+                            rpm = rpm.coerceAtLeast(0f),
+                            speed = speed.coerceAtLeast(0f),
+                            coolant = coolant,
+                            batt = batt,
+                            isConnected = true
+                        )
+                    }
+                    delay(100)
+                } catch (e: Exception) {
+                    LogManager.log(tag, "Polling error: ${e.message}")
+                    _data.value = _data.value.copy(isConnected = false)
+                    disconnectPortOnly()
+                    break
+                }
             }
+            LogManager.log(tag, "Polling stopped")
         }
     }
 
@@ -124,97 +177,174 @@ class ConsultManager(private val context: Context) {
         val p = port ?: return 0
         val cmd = byteArrayOf(0x5A.toByte(), register.toByte())
 
-        try {
-            p.write(cmd, 500)
+        p.write(cmd, 500)
+        val response = readAvailable(p, firstTimeoutMs = 250, idleTimeoutMs = 60, maxBytes = 64)
+        if (response.isEmpty()) return 0
 
-            // Буфер 64 байта
-            val response = ByteArray(64)
-            val n = p.read(response, 500)
-
-            if (n > 0) {
-                val data = response.copyOf(n)
-                // Логируем только если пришли неожиданные данные, чтобы не спамить
-                if (n != 3) {
-                    LogManager.log(TAG, "Рег 0x${Integer.toHexString(register)}: необычный ответ (${n}б): ${bytesToHex(data)}")
-                }
-
-                // По протоколу Consult обычно: Эхо (0x5A, адрес) + Байт данных
-                // Если ответ >= 3 байт, берем третий (индекс 2)
-                return if (data.size >= 3) data[2].toInt() and 0xFF
-                else if (data.size == 2) data[1].toInt() and 0xFF
-                else data[0].toInt() and 0xFF
-            }
-        } catch (e: Exception) {
-            LogManager.log(TAG, "Ошибка чтения рег 0x${Integer.toHexString(register)}: ${e.message}")
+        val value = parseRegisterResponse(register, response)
+        if (value == null) {
+            LogManager.log(tag, "Reg 0x${register.toHex()}: unexpected response (${response.size}b) ${bytesToHex(response)}")
+            return 0
         }
-        return 0
+        return value
+    }
+
+    private fun parseRegisterResponse(register: Int, bytes: ByteArray): Int? {
+        val b = bytes.map { it.toInt() and 0xFF }
+        if (b.isEmpty()) return null
+
+        // Common Consult reply: [FF, FF, <reg>, <value>] or [FF, <reg>, <value>]
+        for (i in 0 until b.size - 2) {
+            val v = b[i]
+            val r = b[i + 1]
+            val value = b[i + 2]
+            val isPrefix = (v == 0xFF || v == 0x00 || v == 0x5A)
+            if (isPrefix && r == (register and 0xFF)) return value
+        }
+
+        // Some adapters may echo command [5A, reg, value, ...]
+        for (i in 0 until b.size - 2) {
+            if (b[i] == 0x5A && b[i + 1] == (register and 0xFF)) return b[i + 2]
+        }
+
+        // Fallbacks observed in simple adapters
+        if (b.size == 1) return b[0]
+        if (b.size == 2) return b[1]
+        if (b[0] == (register and 0xFF) && b.size >= 2) return b[1]
+
+        // Last resort: last byte often carries payload when echo/noise present
+        return b.last()
     }
 
     suspend fun getDtcCodes(): List<String> = withContext(Dispatchers.IO) {
         val p = port ?: return@withContext emptyList()
         try {
-            LogManager.log(TAG, "-> Запрос DTC (0x5A 0x03)")
-            p.write(byteArrayOf(0x5A.toByte(), 0x03.toByte()), 1000)
-            delay(100)
+            val cmd = byteArrayOf(0xD1.toByte()) // Consult DTC read command (common variant)
+            LogManager.log(tag, "-> DTC ${bytesToHex(cmd)}")
+            p.write(cmd, 1000)
+            delay(150)
 
-            // Буфер 128 байт (для списка ошибок)
-            val response = ByteArray(128)
-            val n = p.read(response, 1000)
-
-            if (n > 0) {
-                val data = response.copyOf(n)
-                LogManager.log(TAG, "<- DTC (${n}б): ${bytesToHex(data)}")
-
-                val codes = mutableListOf<String>()
-                // Пропускаем эхо (первые 3 байта: 5A 03 и, возможно, счетчик) и ищем коды до 0x55
-                for (i in 3 until n) {
-                    val b = data[i].toInt() and 0xFF
-                    if (b == 0x55) break
-                    codes.add(String.format("%02X", b))
-                }
-                return@withContext if (codes.isEmpty()) listOf("55") else codes
-            } else {
-                LogManager.log(TAG, "<- DTC: НЕТ ОТВЕТА")
+            val response = readAvailable(p, firstTimeoutMs = 700, idleTimeoutMs = 120, maxBytes = 256)
+            if (response.isEmpty()) {
+                LogManager.log(tag, "<- DTC timeout")
+                return@withContext emptyList()
             }
+            LogManager.log(tag, "<- DTC (${response.size}b): ${bytesToHex(response)}")
+
+            val codes = parseDtcCodes(response)
+            if (codes.isEmpty()) listOf("55") else codes
         } catch (e: Exception) {
-            LogManager.log(TAG, "Ошибка DTC: ${e.message}")
+            LogManager.log(tag, "DTC read error: ${e.message}")
+            emptyList()
         }
-        return@withContext emptyList()
+    }
+
+    private fun parseDtcCodes(bytes: ByteArray): List<String> {
+        val b = bytes.map { it.toInt() and 0xFF }
+        if (b.isEmpty()) return emptyList()
+
+        // Drop obvious echoes/prefix noise and keep plausible DTC bytes.
+        val cleaned = b.filter { it != 0xFF && it != 0xD1 && it != 0x5A }
+        val result = mutableListOf<String>()
+        for (value in cleaned) {
+            if (value == 0x55) break
+            if (value == 0x00) continue
+            result += String.format("%02X", value)
+        }
+        return result.distinct()
     }
 
     suspend fun clearDtcCodes(): Boolean = withContext(Dispatchers.IO) {
         val p = port ?: return@withContext false
         try {
-            LogManager.log(TAG, "-> Сброс DTC (0x5A 0x05)")
-            p.write(byteArrayOf(0x5A.toByte(), 0x05.toByte()), 1000)
+            val cmd = byteArrayOf(0xC1.toByte()) // Consult DTC clear command (common variant)
+            LogManager.log(tag, "-> DTC CLEAR ${bytesToHex(cmd)}")
+            p.write(cmd, 1000)
             delay(200)
-
-            val response = ByteArray(64) // Буфер 64 байта
-            p.read(response, 500)
-
-            LogManager.log(TAG, "DTC сброшены")
-            return@withContext true
+            val response = readAvailable(p, firstTimeoutMs = 500, idleTimeoutMs = 100, maxBytes = 128)
+            if (response.isNotEmpty()) {
+                LogManager.log(tag, "<- DTC CLEAR (${response.size}b): ${bytesToHex(response)}")
+            } else {
+                LogManager.log(tag, "<- DTC CLEAR no response (may still be accepted)")
+            }
+            true
         } catch (e: Exception) {
-            LogManager.log(TAG, "Ошибка сброса DTC: ${e.message}")
+            LogManager.log(tag, "DTC clear error: ${e.message}")
+            false
         }
-        return@withContext false
     }
 
-    private fun bytesToHex(bytes: ByteArray): String {
-        val hexArray = "0123456789ABCDEF".toCharArray()
-        val chars = CharArray(bytes.size * 2)
-        for (j in bytes.indices) {
-            val v = bytes[j].toInt() and 0xFF
-            chars[j * 2] = hexArray[v ushr 4]
-            chars[j * 2 + 1] = hexArray[v and 0x0F]
+    private fun readAvailable(
+        p: UsbSerialPort,
+        firstTimeoutMs: Int,
+        idleTimeoutMs: Int,
+        maxBytes: Int
+    ): ByteArray {
+        val buffer = ByteArray(256)
+        val out = ArrayList<Byte>(64)
+        var timeout = firstTimeoutMs
+
+        while (out.size < maxBytes) {
+            val toRead = minOf(buffer.size, maxBytes - out.size)
+            val n = try {
+                p.read(buffer, timeout)
+            } catch (_: Exception) {
+                break
+            }
+            if (n > 0) {
+                for (i in 0 until n) out.add(buffer[i])
+                timeout = idleTimeoutMs
+            } else {
+                break
+            }
         }
-        return String(chars)
+        return out.toByteArray()
+    }
+
+    private fun disconnectPortOnly() {
+        try { port?.close() } catch (_: Exception) {}
+        port = null
     }
 
     fun disconnect() {
-        LogManager.log(TAG, "Отключение...")
+        LogManager.log(tag, "Disconnect requested")
         _data.value = RealData(isConnected = false)
-        port?.close()
-        port = null
+        disconnectPortOnly()
     }
+
+    fun close() {
+        disconnect()
+        try {
+            if (permissionReceiverRegistered) {
+                appContext.unregisterReceiver(permissionReceiver)
+                permissionReceiverRegistered = false
+            }
+        } catch (_: Exception) {
+        }
+        scope.cancel()
+    }
+
+    private fun ensureReceiverRegistered() {
+        if (permissionReceiverRegistered) return
+        val filter = IntentFilter(actionUsbPermission)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            appContext.registerReceiver(permissionReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("DEPRECATION")
+            appContext.registerReceiver(permissionReceiver, filter)
+        }
+        permissionReceiverRegistered = true
+    }
+
+    private fun bytesToHex(bytes: ByteArray): String {
+        val sb = StringBuilder(bytes.size * 3)
+        for (i in bytes.indices) {
+            val v = bytes[i].toInt() and 0xFF
+            sb.append(String.format("%02X", v))
+            if (i != bytes.lastIndex) sb.append(' ')
+        }
+        return sb.toString()
+    }
+
+    private fun Int.toHex(): String = String.format("%02X", this and 0xFF)
 }
