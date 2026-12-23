@@ -14,7 +14,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlin.math.abs
 
 data class RealData(
     val rpm: Float = 0f,
@@ -24,6 +23,16 @@ data class RealData(
     val isConnected: Boolean = false
 )
 
+/**
+ * Consult 1 (DDL1) request/response protocol:
+ *   init:   FF FF <id>            -> ~id
+ *   cmd:    <cmd> [args]          -> ~cmd [args]   (echo, inverted command byte)
+ *   stream: F0                    -> FF <count> <v1..vN> frames until stopped
+ *   stop:   30                    -> CF / FE
+ *
+ * Live data is requested as one multi-register 5A stream, so all values come
+ * from the same ECU frame instead of five unreliable single-register queries.
+ */
 class ConsultManager(private val context: Context) {
     private val appContext = context.applicationContext
     private var port: UsbSerialPort? = null
@@ -38,6 +47,12 @@ class ConsultManager(private val context: Context) {
     private var pendingConnectCallback: ((Boolean) -> Unit)? = null
     private val readBuffer = ByteArray(256)
     private val portMutex = Mutex()
+    private var pollJob: Job? = null
+    private var connectJob: Job? = null
+    @Volatile private var isConnecting = false
+
+    // Registers needed for the dashboard, in frame order.
+    private val liveRegisters = intArrayOf(0x00, 0x01, 0x0B, 0x08, 0x0C)
 
     private val permissionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -56,11 +71,17 @@ class ConsultManager(private val context: Context) {
     }
 
     fun connect(onResult: (Boolean) -> Unit) {
+        if (_data.value.isConnected || isConnecting) {
+            LogManager.log(tag, "Connect ignored: already connected/connecting")
+            onResult(_data.value.isConnected)
+            return
+        }
         connectInternal(onResult)
     }
 
     private fun connectInternal(onResult: (Boolean) -> Unit) {
         ensureReceiverRegistered()
+        isConnecting = true
 
         val usbManager = appContext.getSystemService(Context.USB_SERVICE) as UsbManager
         val drivers = UsbSerialProber.getDefaultProber().findAllDrivers(usbManager)
@@ -68,6 +89,7 @@ class ConsultManager(private val context: Context) {
 
         if (drivers.isEmpty()) {
             LogManager.log(tag, "No USB serial device found. Check cable/OTG.")
+            isConnecting = false
             onResult(false)
             return
         }
@@ -82,15 +104,19 @@ class ConsultManager(private val context: Context) {
             val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
             val intent = PendingIntent.getBroadcast(appContext, 0, Intent(actionUsbPermission), flags)
             usbManager.requestPermission(device, intent)
+            isConnecting = false // re-enters from permission callback
             return
         }
 
-        scope.launch {
+        connectJob?.cancel()
+        pollJob?.cancel()
+        connectJob = scope.launch {
             try {
                 disconnectPortOnly()
                 LogManager.log(tag, "Opening USB port...")
                 val connection = usbManager.openDevice(device) ?: run {
                     LogManager.log(tag, "openDevice() returned null")
+                    isConnecting = false
                     withContext(Dispatchers.Main) { onResult(false) }
                     return@launch
                 }
@@ -98,8 +124,9 @@ class ConsultManager(private val context: Context) {
                 val serialPort = driver.ports[0]
                 serialPort.open(connection)
                 serialPort.setParameters(9600, 8, UsbSerialPort.STOPBITS_1, UsbSerialPort.PARITY_NONE)
-                serialPort.dtr = true
-                serialPort.rts = true
+                // A32 interface expects DTR/RTS dropped after opening.
+                serialPort.dtr = false
+                serialPort.rts = false
                 runCatching { serialPort.purgeHwBuffers(true, true) }
                 port = serialPort
                 LogManager.log(tag, "Port opened (9600 8N1)")
@@ -107,94 +134,87 @@ class ConsultManager(private val context: Context) {
                 if (initEcu(serialPort)) {
                     LogManager.log(tag, "ECU init OK")
                     _data.value = _data.value.copy(isConnected = true)
+                    isConnecting = false
                     withContext(Dispatchers.Main) { onResult(true) }
                     startPolling()
                 } else {
                     LogManager.log(tag, "ECU init failed (no valid response)")
                     disconnectPortOnly()
                     _data.value = _data.value.copy(isConnected = false)
+                    isConnecting = false
                     withContext(Dispatchers.Main) { onResult(false) }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 LogManager.log(tag, "Connect error: ${e.message}")
                 disconnectPortOnly()
                 _data.value = _data.value.copy(isConnected = false)
+                isConnecting = false
                 withContext(Dispatchers.Main) { onResult(false) }
             }
         }
     }
 
-    private suspend fun initEcu(p: UsbSerialPort): Boolean = withContext(Dispatchers.IO) {
+    private suspend fun initEcu(p: UsbSerialPort): Boolean = portMutex.withLock {
+        stopStream(p)
+        drainInput(p)
         val initCmd = byteArrayOf(0xFF.toByte(), 0xFF.toByte(), 0xEF.toByte())
         LogManager.log(tag, "-> INIT ${bytesToHex(initCmd)}")
         p.write(initCmd, 1000)
-        delay(200)
 
-        val response = readAvailable(p, firstTimeoutMs = 700, idleTimeoutMs = 120, maxBytes = 128)
-        if (response.isEmpty()) {
-            LogManager.log(tag, "<- INIT timeout (no data)")
-            return@withContext false
-        }
+        val response = readBytes(p, 3, 700)
         LogManager.log(tag, "<- INIT (${response.size}b): ${bytesToHex(response)}")
-
-        // Accept common patterns: 0x10 (ack) or echoed bytes containing 0x10.
-        response.any { (it.toInt() and 0xFF) == 0x10 }
+        // EF -> 10 (generic), ED -> 12 (A32); some ECUs prepend 00 00.
+        val b = response.map { it.toInt() and 0xFF }
+        b.contains(0x10) || b.contains(0x12)
     }
 
     private fun startPolling() {
+        pollJob?.cancel()
         LogManager.log(tag, "Polling started")
-        scope.launch(ioDispatcher) {
-            // Round-robin polling (Consult 1 is request/response, no continuous stream)
-            val pollOrder = intArrayOf(0x00, 0x01, 0x0B, 0x08, 0x0C)
-            var pollIndex = 0
-            var rpmHigh = 0
-            var rpmLow = 0
-            var speedRaw = 0
-            var tempRaw = 0
-            var battRaw = 0
-            var lastUiEmitMs = 0L
-            var lastErrorLogMs = 0L
+        pollJob = scope.launch(ioDispatcher) {
+            var consecutiveFailures = 0
+            var lastFailureLogMs = 0L
+            var lastFrameLogMs = 0L
 
             while (isActive && _data.value.isConnected) {
                 val loopStart = System.currentTimeMillis()
                 try {
-                    when (pollOrder[pollIndex]) {
-                        0x00 -> rpmHigh = readRegister(0x00)
-                        0x01 -> rpmLow = readRegister(0x01)
-                        0x0B -> speedRaw = readRegister(0x0B)
-                        0x08 -> tempRaw = readRegister(0x08)
-                        0x0C -> battRaw = readRegister(0x0C)
+                    val snapshot = readLiveSnapshot()
+                    if (snapshot != null) {
+                        consecutiveFailures = 0
+                        _data.value = snapshot.copy(isConnected = true)
+                        val now = System.currentTimeMillis()
+                        if (now - lastFrameLogMs > 3000L) {
+                            lastFrameLogMs = now
+                            LogManager.log(
+                                tag,
+                                "Live: rpm=${snapshot.rpm.toInt()} speed=${snapshot.speed.toInt()} " +
+                                    "coolant=${snapshot.coolant.toInt()} batt=${String.format("%.1f", snapshot.batt)}"
+                            )
+                        }
+                    } else {
+                        consecutiveFailures++
+                        val now = System.currentTimeMillis()
+                        if (now - lastFailureLogMs > 2000L) {
+                            lastFailureLogMs = now
+                            LogManager.log(tag, "No valid frame (attempt $consecutiveFailures), retrying")
+                        }
+                        if (consecutiveFailures >= 8) {
+                            LogManager.log(tag, "ECU stopped responding, reinitializing")
+                            port?.let { initEcu(it) }
+                            consecutiveFailures = 0
+                        }
                     }
-                    pollIndex = (pollIndex + 1) % pollOrder.size
 
-                    val now = System.currentTimeMillis()
-                    // Emit latest snapshot at ~20 Hz (UI animates to 60 fps separately)
-                    if (now - lastUiEmitMs >= 50L) {
-                        val rpm = ((rpmHigh shl 8) or rpmLow) * 12.5f
-                        val speed = speedRaw * 2f
-                        val coolant = (tempRaw - 50).toFloat()
-                        val batt = (battRaw * 80) / 1000f
-
-                        _data.value = RealData(
-                            rpm = rpm.coerceAtLeast(0f),
-                            speed = speed.coerceAtLeast(0f),
-                            coolant = coolant,
-                            batt = batt,
-                            isConnected = true
-                        )
-                        lastUiEmitMs = now
-                    }
-
-                    // Small pacing to avoid hammering adapter/ECU; tune with real hardware.
                     val elapsed = System.currentTimeMillis() - loopStart
-                    val targetStepMs = 12L
+                    val targetStepMs = 30L
                     if (elapsed < targetStepMs) delay(targetStepMs - elapsed)
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
-                    val now = System.currentTimeMillis()
-                    if (now - lastErrorLogMs > 1000L) {
-                        LogManager.log(tag, "Polling error: ")
-                        lastErrorLogMs = now
-                    }
+                    LogManager.log(tag, "Polling error: ${e.message}")
                     _data.value = _data.value.copy(isConnected = false)
                     disconnectPortOnly()
                     break
@@ -204,119 +224,197 @@ class ConsultManager(private val context: Context) {
         }
     }
 
-    private val loggedRegisters = mutableSetOf<Int>()
-    private var rawLogAtMs = 0L
+    /**
+     * Sends one multi-register 5A request + F0, reads the first FF frame,
+     * then stops the stream with 30.
+     */
+    private suspend fun readLiveSnapshot(): RealData? = portMutex.withLock {
+        val p = port ?: return@withLock null
 
-    private suspend fun readRegister(register: Int): Int = portMutex.withLock {
-        val p = port ?: return@withLock 0
-        val cmd = byteArrayOf(0x5A.toByte(), register.toByte())
+        for (attempt in 1..2) {
+            val cmd = ByteArray(liveRegisters.size * 2 + 1)
+            var idx = 0
+            for (reg in liveRegisters) {
+                cmd[idx++] = 0x5A.toByte()
+                cmd[idx++] = reg.toByte()
+            }
+            cmd[idx] = 0xF0.toByte()
 
-        p.write(cmd, 500)
-        val response = readAvailable(p, firstTimeoutMs = 250, idleTimeoutMs = 60, maxBytes = 64)
-        if (response.isEmpty()) return@withLock 0
+            val echo = ByteArray(liveRegisters.size * 2) { i ->
+                if (i % 2 == 0) 0xA5.toByte() else liveRegisters[i / 2].toByte()
+            }
+            if (!sendCommand(p, cmd, echo)) continue
 
-        val value = parseRegisterResponse(register, response)
+            val frame = readFrame(p, 700)
+            stopStream(p)
+            if (frame == null || frame.count != liveRegisters.size) {
+                LogManager.log(
+                    tag,
+                    "Reg frame invalid (attempt $attempt): ${frame?.let { bytesToHex(it.toBytes()) } ?: "none"}"
+                )
+                continue
+            }
 
-        // Log each register once on first poll, then rarely (throttled by time)
-        val now = System.currentTimeMillis()
-        if (loggedRegisters.add(register) || now - rawLogAtMs > 3000L) {
-            rawLogAtMs = now
-            LogManager.log(tag, "Reg 0x${register.toHex()} raw (${response.size}b): ${bytesToHex(response)} -> $value")
+            val v = frame.payload.map { it.toInt() and 0xFF }
+            val rpm = ((v[0] shl 8) or v[1]) * 12.5f
+            val speed = v[2] * 2f
+            val coolant = (v[3] - 50).toFloat()
+            val batt = v[4] * 80 / 1000f
+            LogManager.log(tag, "-> LIVE ${bytesToHex(cmd)}")
+            LogManager.log(tag, "<- FRAME ${bytesToHex(frame.toBytes())}")
+            return@withLock RealData(
+                rpm = rpm.coerceAtLeast(0f),
+                speed = speed.coerceAtLeast(0f),
+                coolant = coolant,
+                batt = batt,
+                isConnected = true
+            )
         }
-        return@withLock value
+        null
     }
-    private fun parseRegisterResponse(register: Int, bytes: ByteArray): Int {
-        if (bytes.isEmpty()) return 0
-        // Consult 1 answers to 0x5A <reg> are typically 3 bytes: [status/status, <reg?>, <value>]
-        // Observed INIT reply: 00 00 10 -> payload is the 3rd byte (index 2), like original code.
-        return when {
-            bytes.size >= 3 -> bytes[2].toInt() and 0xFF
-            bytes.size == 2 -> bytes[1].toInt() and 0xFF
-            else -> bytes[0].toInt() and 0xFF
-        }
-    }
+
     suspend fun getDtcCodes(): List<String> = portMutex.withLock {
         val p = port ?: return@withLock emptyList()
-        try {
-            val cmd = byteArrayOf(0xD1.toByte()) // Consult DTC read command (common variant)
-            LogManager.log(tag, "-> DTC ${bytesToHex(cmd)}")
-            p.write(cmd, 1000)
-            delay(150)
-
-            val response = readAvailable(p, firstTimeoutMs = 700, idleTimeoutMs = 120, maxBytes = 256)
-            if (response.isEmpty()) {
-                LogManager.log(tag, "<- DTC timeout")
-                return@withLock emptyList()
+        val cmd = byteArrayOf(0xD1.toByte(), 0xF0.toByte())
+        LogManager.log(tag, "-> DTC ${bytesToHex(cmd)}")
+        if (!sendCommand(p, cmd, byteArrayOf(0x2E.toByte()))) {
+            LogManager.log(tag, "<- DTC no echo")
+            return@withLock emptyList()
+        }
+        val frame = readFrame(p, 800)
+        stopStream(p)
+        if (frame == null) {
+            LogManager.log(tag, "<- DTC timeout")
+            return@withLock emptyList()
+        }
+        LogManager.log(tag, "<- DTC (${frame.count}b): ${bytesToHex(frame.toBytes())}")
+        // D1 returns (code, start) pairs; 55 = no malfunction.
+        val b = frame.payload.map { it.toInt() and 0xFF }
+        val codes = mutableListOf<String>()
+        var i = 0
+        while (i + 1 < b.size) {
+            if (b[i] == 0x55) {
+                codes += "55"
+                break
             }
-            LogManager.log(tag, "<- DTC (${response.size}b): ${bytesToHex(response)}")
-
-            val codes = parseDtcCodes(response)
-            if (codes.isEmpty()) listOf("55") else codes
-        } catch (e: Exception) {
-            LogManager.log(tag, "DTC read error: ${e.message}")
-            emptyList()
+            if (b[i] != 0x00) codes += String.format("%02X", b[i])
+            i += 2
         }
-    }
-
-    private fun parseDtcCodes(bytes: ByteArray): List<String> {
-        val b = bytes.map { it.toInt() and 0xFF }
-        if (b.isEmpty()) return emptyList()
-
-        // Drop obvious echoes/prefix noise and keep plausible DTC bytes.
-        val cleaned = b.filter { it != 0xFF && it != 0xD1 && it != 0x5A }
-        val result = mutableListOf<String>()
-        for (value in cleaned) {
-            if (value == 0x55) break
-            if (value == 0x00) continue
-            result += String.format("%02X", value)
-        }
-        return result.distinct()
+        codes.ifEmpty { listOf("55") }
     }
 
     suspend fun clearDtcCodes(): Boolean = portMutex.withLock {
         val p = port ?: return@withLock false
-        try {
-            val cmd = byteArrayOf(0xC1.toByte()) // Consult DTC clear command (common variant)
-            LogManager.log(tag, "-> DTC CLEAR ${bytesToHex(cmd)}")
-            p.write(cmd, 1000)
-            delay(200)
-            val response = readAvailable(p, firstTimeoutMs = 500, idleTimeoutMs = 100, maxBytes = 128)
-            if (response.isNotEmpty()) {
-                LogManager.log(tag, "<- DTC CLEAR (${response.size}b): ${bytesToHex(response)}")
-            } else {
-                LogManager.log(tag, "<- DTC CLEAR no response (may still be accepted)")
-            }
-            true
-        } catch (e: Exception) {
-            LogManager.log(tag, "DTC clear error: ${e.message}")
-            false
-        }
+        val cmd = byteArrayOf(0xC1.toByte(), 0xF0.toByte())
+        LogManager.log(tag, "-> DTC CLEAR ${bytesToHex(cmd)}")
+        val ok = sendCommand(p, cmd, byteArrayOf(0x3E.toByte()))
+        val frame = readFrame(p, 500)
+        stopStream(p)
+        if (frame != null) LogManager.log(tag, "<- DTC CLEAR ${bytesToHex(frame.toBytes())}")
+        ok
     }
 
-    private fun readAvailable(
-        p: UsbSerialPort,
-        firstTimeoutMs: Int,
-        idleTimeoutMs: Int,
-        maxBytes: Int
-    ): ByteArray {
-        val out = ArrayList<Byte>(minOf(maxBytes, 64))
-        var timeout = firstTimeoutMs
+    /** Send 30 and drain until CF/FE ack or silence. Call before every command. */
+    private fun stopStream(p: UsbSerialPort) {
+        try {
+            p.write(byteArrayOf(0x30.toByte()), 300)
+            val deadline = System.currentTimeMillis() + 220L
+            while (System.currentTimeMillis() < deadline) {
+                val n = p.read(readBuffer, readBuffer.size, 60)
+                if (n <= 0) break
+                var sawAck = false
+                for (i in 0 until n) {
+                    val v = readBuffer[i].toInt() and 0xFF
+                    if (v == 0xCF || v == 0xFE) sawAck = true
+                }
+                if (sawAck) break
+            }
+        } catch (_: Exception) {
+            // ignore
+        }
+        drainInput(p)
+    }
 
-        while (out.size < maxBytes) {
-            val toRead = minOf(readBuffer.size, maxBytes - out.size)
+    /**
+     * Sends [cmd] (which includes F0 for streaming commands) after stopping any
+     * active stream, and verifies [expectedEcho]. Retries once for A32 echo glitches.
+     */
+    private fun sendCommand(p: UsbSerialPort, cmd: ByteArray, expectedEcho: ByteArray): Boolean {
+        for (attempt in 1..2) {
+            stopStream(p)
+            p.write(cmd, 500)
+            val echo = readBytes(p, expectedEcho.size, 500)
+            if (echo.contentEquals(expectedEcho)) return true
+            LogManager.log(
+                tag,
+                "Echo mismatch (attempt $attempt): expected ${bytesToHex(expectedEcho)}, got ${bytesToHex(echo)}"
+            )
+        }
+        return false
+    }
+
+    /** Reads exactly [count] bytes or until [timeoutMs] elapses. */
+    private fun readBytes(p: UsbSerialPort, count: Int, timeoutMs: Int): ByteArray {
+        val out = ArrayList<Byte>(count)
+        val deadline = System.currentTimeMillis() + timeoutMs.toLong()
+        while (out.size < count && System.currentTimeMillis() < deadline) {
+            val remaining = (deadline - System.currentTimeMillis()).toInt().coerceAtLeast(1)
             val n = try {
-                p.read(readBuffer, toRead, timeout)
+                p.read(readBuffer, minOf(count - out.size, readBuffer.size), minOf(remaining, 100))
             } catch (_: Exception) {
-                break
+                0
             }
             if (n > 0) {
                 for (i in 0 until n) out.add(readBuffer[i])
-                timeout = idleTimeoutMs
-            } else {
-                break
             }
         }
         return out.toByteArray()
+    }
+
+    /** Reads a stream frame [FF, count, d1..dN], parsing strictly by the length byte. */
+    private fun readFrame(p: UsbSerialPort, timeoutMs: Int): ConsultFrame? {
+        val buf = ArrayList<Int>(64)
+        val deadline = System.currentTimeMillis() + timeoutMs.toLong()
+
+        while (System.currentTimeMillis() < deadline) {
+            if (buf.size >= 2) {
+                if (buf[0] != 0xFF) {
+                    buf.removeAt(0)
+                    continue
+                }
+                val count = buf[1]
+                if (count in 1..60 && buf.size >= 2 + count) {
+                    val payload = ByteArray(count) { buf[2 + it].toByte() }
+                    return ConsultFrame(count, payload)
+                }
+                if (buf.size > 64) buf.removeAt(0)
+            }
+
+            val remaining = (deadline - System.currentTimeMillis()).toInt().coerceAtLeast(1)
+            val n = try {
+                p.read(readBuffer, readBuffer.size, minOf(remaining, 120))
+            } catch (_: Exception) {
+                0
+            }
+            if (n > 0) {
+                for (i in 0 until n) {
+                    buf.add(readBuffer[i].toInt() and 0xFF)
+                    if (buf.size > 128) buf.removeAt(0)
+                }
+            }
+        }
+        return null
+    }
+
+    private fun drainInput(p: UsbSerialPort) {
+        try {
+            repeat(3) {
+                val n = p.read(readBuffer, readBuffer.size, 20)
+                if (n <= 0) return
+            }
+        } catch (_: Exception) {
+            // ignore
+        }
     }
 
     private fun disconnectPortOnly() {
@@ -326,6 +424,9 @@ class ConsultManager(private val context: Context) {
 
     fun disconnect() {
         LogManager.log(tag, "Disconnect requested")
+        pollJob?.cancel()
+        connectJob?.cancel()
+        isConnecting = false
         _data.value = RealData(isConnected = false)
         disconnectPortOnly()
     }
@@ -364,11 +465,7 @@ class ConsultManager(private val context: Context) {
         return sb.toString()
     }
 
-    private fun Int.toHex(): String = String.format("%02X", this and 0xFF)
+    private data class ConsultFrame(val count: Int, val payload: ByteArray) {
+        fun toBytes(): ByteArray = byteArrayOf(0xFF.toByte(), count.toByte()) + payload
+    }
 }
-
-
-
-
-
-
