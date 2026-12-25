@@ -49,6 +49,8 @@ class ConsultManager(private val context: Context) {
     private val portMutex = Mutex()
     private var pollJob: Job? = null
     private var connectJob: Job? = null
+    private var lastRawLogAtMs = 0L
+    private var frameLogged = false
     @Volatile private var isConnecting = false
 
     // Registers needed for the dashboard, in frame order.
@@ -163,11 +165,25 @@ class ConsultManager(private val context: Context) {
         LogManager.log(tag, "-> INIT ${bytesToHex(initCmd)}")
         p.write(initCmd, 1000)
 
-        val response = readBytes(p, 3, 700)
-        LogManager.log(tag, "<- INIT (${response.size}b): ${bytesToHex(response)}")
-        // EF -> 10 (generic), ED -> 12 (A32); some ECUs prepend 00 00.
-        val b = response.map { it.toInt() and 0xFF }
-        b.contains(0x10) || b.contains(0x12)
+        val out = ArrayList<Int>(8)
+        val deadline = System.currentTimeMillis() + 500L
+        while (System.currentTimeMillis() < deadline) {
+            val remaining = (deadline - System.currentTimeMillis()).toInt().coerceAtLeast(1)
+            val n = try {
+                p.read(readBuffer, readBuffer.size, minOf(remaining, 100))
+            } catch (_: Exception) {
+                0
+            }
+            if (n > 0) {
+                for (i in 0 until n) out.add(readBuffer[i].toInt() and 0xFF)
+                // EF -> 10 (generic), ED -> 12 (A32); some ECUs prepend 00 00.
+                if (out.contains(0x10) || out.contains(0x12)) break
+            } else if (out.isNotEmpty()) {
+                break
+            }
+        }
+        LogManager.log(tag, "<- INIT (${out.size}b): ${bytesToHex(ByteArray(out.size) { out[it].toByte() })}")
+        out.contains(0x10) || out.contains(0x12)
     }
 
     private fun startPolling() {
@@ -226,7 +242,9 @@ class ConsultManager(private val context: Context) {
 
     /**
      * Sends one multi-register 5A request + F0, reads the first FF frame,
-     * then stops the stream with 30.
+     * then stops the stream with 30. Echo bytes may arrive fragmented (FTDI
+     * latency), so we never require a contiguous echo — the frame length byte
+     * is the only synchronization point.
      */
     private suspend fun readLiveSnapshot(): RealData? = portMutex.withLock {
         val p = port ?: return@withLock null
@@ -240,18 +258,20 @@ class ConsultManager(private val context: Context) {
             }
             cmd[idx] = 0xF0.toByte()
 
-            val echo = ByteArray(liveRegisters.size * 2) { i ->
-                if (i % 2 == 0) 0xA5.toByte() else liveRegisters[i / 2].toByte()
-            }
-            if (!sendCommand(p, cmd, echo)) continue
-
-            val frame = readFrame(p, 700)
+            stopStream(p)
+            p.write(cmd, 500)
+            val frame = readFrame(p, 900)
             stopStream(p)
             if (frame == null || frame.count != liveRegisters.size) {
-                LogManager.log(
-                    tag,
-                    "Reg frame invalid (attempt $attempt): ${frame?.let { bytesToHex(it.toBytes()) } ?: "none"}"
-                )
+                val now = System.currentTimeMillis()
+                if (now - lastRawLogAtMs > 2000L) {
+                    lastRawLogAtMs = now
+                    LogManager.log(
+                        tag,
+                        "Frame invalid (attempt $attempt): echo=${bytesToHex(frame?.prefix ?: byteArrayOf())} " +
+                            "frame=${frame?.let { bytesToHex(it.toBytes()) } ?: "none"}"
+                    )
+                }
                 continue
             }
 
@@ -260,8 +280,13 @@ class ConsultManager(private val context: Context) {
             val speed = v[2] * 2f
             val coolant = (v[3] - 50).toFloat()
             val batt = v[4] * 80 / 1000f
-            LogManager.log(tag, "-> LIVE ${bytesToHex(cmd)}")
-            LogManager.log(tag, "<- FRAME ${bytesToHex(frame.toBytes())}")
+            val now = System.currentTimeMillis()
+            if (!frameLogged || now - lastRawLogAtMs > 3000L) {
+                frameLogged = true
+                lastRawLogAtMs = now
+                LogManager.log(tag, "-> LIVE ${bytesToHex(cmd)}")
+                LogManager.log(tag, "<- FRAME ${bytesToHex(frame.toBytes())} (echo ${bytesToHex(frame.prefix)})")
+            }
             return@withLock RealData(
                 rpm = rpm.coerceAtLeast(0f),
                 speed = speed.coerceAtLeast(0f),
@@ -277,11 +302,9 @@ class ConsultManager(private val context: Context) {
         val p = port ?: return@withLock emptyList()
         val cmd = byteArrayOf(0xD1.toByte(), 0xF0.toByte())
         LogManager.log(tag, "-> DTC ${bytesToHex(cmd)}")
-        if (!sendCommand(p, cmd, byteArrayOf(0x2E.toByte()))) {
-            LogManager.log(tag, "<- DTC no echo")
-            return@withLock emptyList()
-        }
-        val frame = readFrame(p, 800)
+        stopStream(p)
+        p.write(cmd, 500)
+        val frame = readFrame(p, 900)
         stopStream(p)
         if (frame == null) {
             LogManager.log(tag, "<- DTC timeout")
@@ -307,11 +330,12 @@ class ConsultManager(private val context: Context) {
         val p = port ?: return@withLock false
         val cmd = byteArrayOf(0xC1.toByte(), 0xF0.toByte())
         LogManager.log(tag, "-> DTC CLEAR ${bytesToHex(cmd)}")
-        val ok = sendCommand(p, cmd, byteArrayOf(0x3E.toByte()))
-        val frame = readFrame(p, 500)
+        stopStream(p)
+        p.write(cmd, 500)
+        val frame = readFrame(p, 600)
         stopStream(p)
         if (frame != null) LogManager.log(tag, "<- DTC CLEAR ${bytesToHex(frame.toBytes())}")
-        ok
+        true
     }
 
     /** Send 30 and drain until CF/FE ack or silence. Call before every command. */
@@ -335,59 +359,32 @@ class ConsultManager(private val context: Context) {
         drainInput(p)
     }
 
-    /**
-     * Sends [cmd] (which includes F0 for streaming commands) after stopping any
-     * active stream, and verifies [expectedEcho]. Retries once for A32 echo glitches.
-     */
-    private fun sendCommand(p: UsbSerialPort, cmd: ByteArray, expectedEcho: ByteArray): Boolean {
-        for (attempt in 1..2) {
-            stopStream(p)
-            p.write(cmd, 500)
-            val echo = readBytes(p, expectedEcho.size, 500)
-            if (echo.contentEquals(expectedEcho)) return true
-            LogManager.log(
-                tag,
-                "Echo mismatch (attempt $attempt): expected ${bytesToHex(expectedEcho)}, got ${bytesToHex(echo)}"
-            )
-        }
-        return false
-    }
-
-    /** Reads exactly [count] bytes or until [timeoutMs] elapses. */
-    private fun readBytes(p: UsbSerialPort, count: Int, timeoutMs: Int): ByteArray {
-        val out = ArrayList<Byte>(count)
-        val deadline = System.currentTimeMillis() + timeoutMs.toLong()
-        while (out.size < count && System.currentTimeMillis() < deadline) {
-            val remaining = (deadline - System.currentTimeMillis()).toInt().coerceAtLeast(1)
-            val n = try {
-                p.read(readBuffer, minOf(count - out.size, readBuffer.size), minOf(remaining, 100))
-            } catch (_: Exception) {
-                0
-            }
-            if (n > 0) {
-                for (i in 0 until n) out.add(readBuffer[i])
-            }
-        }
-        return out.toByteArray()
-    }
-
     /** Reads a stream frame [FF, count, d1..dN], parsing strictly by the length byte. */
     private fun readFrame(p: UsbSerialPort, timeoutMs: Int): ConsultFrame? {
-        val buf = ArrayList<Int>(64)
+        val buf = ArrayList<Int>(128)
+        val prefix = ArrayList<Int>(32)
         val deadline = System.currentTimeMillis() + timeoutMs.toLong()
 
         while (System.currentTimeMillis() < deadline) {
-            if (buf.size >= 2) {
-                if (buf[0] != 0xFF) {
+            val ffIndex = buf.indexOf(0xFF)
+            if (ffIndex > 0) {
+                // Bytes before FF are echo (A5 <reg>...) or leftover stream noise.
+                repeat(ffIndex) {
+                    val b = buf.removeAt(0)
+                    if (prefix.size < 32) prefix.add(b)
+                }
+                continue
+            }
+            if (ffIndex == 0 && buf.size >= 2) {
+                val count = buf[1]
+                if (count !in 1..60) {
                     buf.removeAt(0)
                     continue
                 }
-                val count = buf[1]
-                if (count in 1..60 && buf.size >= 2 + count) {
+                if (buf.size >= 2 + count) {
                     val payload = ByteArray(count) { buf[2 + it].toByte() }
-                    return ConsultFrame(count, payload)
+                    return ConsultFrame(count, payload, ByteArray(prefix.size) { prefix[it].toByte() })
                 }
-                if (buf.size > 64) buf.removeAt(0)
             }
 
             val remaining = (deadline - System.currentTimeMillis()).toInt().coerceAtLeast(1)
@@ -397,10 +394,8 @@ class ConsultManager(private val context: Context) {
                 0
             }
             if (n > 0) {
-                for (i in 0 until n) {
-                    buf.add(readBuffer[i].toInt() and 0xFF)
-                    if (buf.size > 128) buf.removeAt(0)
-                }
+                for (i in 0 until n) buf.add(readBuffer[i].toInt() and 0xFF)
+                if (buf.size > 256) buf.subList(0, buf.size - 128).clear()
             }
         }
         return null
@@ -465,7 +460,7 @@ class ConsultManager(private val context: Context) {
         return sb.toString()
     }
 
-    private data class ConsultFrame(val count: Int, val payload: ByteArray) {
+    private data class ConsultFrame(val count: Int, val payload: ByteArray, val prefix: ByteArray = byteArrayOf()) {
         fun toBytes(): ByteArray = byteArrayOf(0xFF.toByte(), count.toByte()) + payload
     }
 }
