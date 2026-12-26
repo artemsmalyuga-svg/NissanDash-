@@ -91,6 +91,8 @@ class MainActivity : ComponentActivity() {
 
 data class AppSettings(
     val tankCapacity: Float = 50f,
+    val injectorCcMin: Float = 250f,
+    val cylinders: Int = 4,
     val tireWidth: Float = 195f,
     val tireAspect: Float = 60f,
     val tireRim: Float = 15f,
@@ -141,6 +143,8 @@ fun DashboardScreen() {
         mutableStateOf(
             AppSettings(
                 tankCapacity = prefs.getFloat("tank", 50f),
+                injectorCcMin = prefs.getFloat("injCc", 250f),
+                cylinders = prefs.getInt("cyl", 4),
                 tireWidth = prefs.getFloat("tireW", 195f),
                 tireAspect = prefs.getFloat("tireA", 60f),
                 tireRim = prefs.getFloat("tireR", 15f),
@@ -196,9 +200,7 @@ fun DashboardScreen() {
                 gear = "N",
                 coolant = 0f,
                 batt = 0f,
-                trip = 0f,
-                avgCons = "--.-",
-                range = 0
+                trip = 0f
             )
         }
     }
@@ -207,6 +209,8 @@ fun DashboardScreen() {
     LaunchedEffect(Unit) {
         var phase = 0f
         var sessionDist = 0f
+        var sessionFuel = 0f
+        var sourceTag = ""
         var saveCounter = 0
         var demoTemp = 40f
         var demoBatt = 12.0f
@@ -249,12 +253,32 @@ fun DashboardScreen() {
             val rd = latestRealData
             val s = latestSettings
             val demo = latestDemoMode
+            val newSource = when {
+                rd.isConnected -> "usb"
+                demo -> "demo"
+                else -> "idle"
+            }
+            if (newSource != sourceTag) {
+                sessionDist = 0f
+                sessionFuel = 0f
+                avgText = "--.-"
+                rangeVal = 0
+                sourceTag = newSource
+            }
 
             if (rd.isConnected) {
                 val gear = calculateGear(rd.speed, rd.rpm, s)
                 val distFrame = (rd.speed / 3600f) * dt
+                sessionDist += distFrame
                 odo += distFrame
                 trip += distFrame
+
+                val fuelUsed = fuelFlowLph(rd.rpm, rd.injPulseMs, s.cylinders, s.injectorCcMin) * (dt / 3600f)
+                sessionFuel += fuelUsed
+                fuel = (fuel - fuelUsed).coerceAtLeast(0f)
+                val (avg, range) = avgAndRange(sessionDist, sessionFuel, fuel)
+                avgText = avg
+                rangeVal = range
 
                 state = latestState.copy(
                     rpm = rd.rpm.coerceAtLeast(0f),
@@ -316,16 +340,15 @@ fun DashboardScreen() {
                 odo += distFrame
                 trip += distFrame
 
-                val instantCons = if (cSpeed < 2f) 1.0f + (cRpm / 8000f) * 2.0f else 6.0f + (cRpm / 1000f) * 1.5f
-                val fuelUsed = if (cSpeed < 2f) instantCons * (dt / 3600f) else (instantCons / 100f) * distFrame
-                val demoFuelUsed = fuelUsed * 50f
-                if (demoFuelUsed > 0f) fuel = (fuel - demoFuelUsed).coerceAtLeast(0f)
+                val demoInjMs = 1.2f + (cRpm / 8000f) * 6.5f
+                val fuelUsed = fuelFlowLph(cRpm, demoInjMs, s.cylinders, s.injectorCcMin) * (dt / 3600f)
+                sessionFuel += fuelUsed
+                fuel = (fuel - fuelUsed).coerceAtLeast(0f)
+                val (avg, range) = avgAndRange(sessionDist, sessionFuel, fuel)
+                avgText = avg
+                rangeVal = range
 
                 val gear = calculateGear(cSpeed, cRpm, s)
-                val realAvg = if (sessionDist > 0.01f) (fuelUsed / sessionDist) * 100f * 50f else 0f
-                avgText = if (sessionDist > 0.05f) String.format(Locale.US, "%.1f", realAvg.coerceAtMost(99f)) else "--.-"
-                val calcAvg = if (realAvg > 0.1f) realAvg else 10f
-                rangeVal = ((fuel / calcAvg) * 100).toInt().coerceAtLeast(0)
 
                 state = latestState.copy(
                     rpm = cRpm,
@@ -873,6 +896,16 @@ fun DashboardScreen() {
                         currentFuel = v
                         prefs.edit().putFloat("currentFuel", v).apply()
                     }
+                    SettingsField("Форсунки (сс/мин)", settings.injectorCcMin) { newVal ->
+                        val v = newVal.coerceIn(50f, 1000f)
+                        settings = settings.copy(injectorCcMin = v)
+                        prefs.edit().putFloat("injCc", v).apply()
+                    }
+                    SettingsField("Цилиндров", settings.cylinders.toFloat()) { newVal ->
+                        val v = newVal.toInt().coerceIn(2, 12)
+                        settings = settings.copy(cylinders = v)
+                        prefs.edit().putInt("cyl", v).apply()
+                    }
                 }
 
                 SettingsSection("Колеса") {
@@ -921,6 +954,26 @@ fun DashboardScreen() {
 }
 
 // --- Вспомогательные функции и UI ---
+
+/** Мгновенный расход (л/ч) по длительности импульса форсунок Consult 1.
+ *  В 4-тактном ДВС каждый цилиндр впрыскивает 1 раз за 2 оборота:
+ *  V[л/ч] = rpm * цилиндры * [мс] * [сс/мин] / 2_000_000. */
+fun fuelFlowLph(rpm: Float, injPulseMs: Float, cylinders: Int, injectorCcMin: Float): Float {
+    if (rpm <= 0f || injPulseMs <= 0f || cylinders <= 0 || injectorCcMin <= 0f) return 0f
+    return rpm * cylinders * injPulseMs * injectorCcMin / 2_000_000f
+}
+
+/** Средний расход за поездку (л/100 км) и запас хода (км). */
+fun avgAndRange(sessionDistKm: Float, sessionFuelL: Float, fuelL: Float): Pair<String, Int> {
+    val avg = if (sessionDistKm >= 0.3f && sessionFuelL > 0f) {
+        sessionFuelL / sessionDistKm * 100f
+    } else 0f
+    val avgText = if (avg > 0f) String.format(Locale.US, "%.1f", avg.coerceIn(0f, 99.9f)) else "--.-"
+    // Пока пробег небольшой, запас хода считаем от базового расхода 10 л/100 км.
+    val calcAvg = if (sessionDistKm >= 1f && avg > 0f) avg.coerceIn(2f, 40f) else 10f
+    val range = ((fuelL / calcAvg) * 100f).toInt().coerceAtLeast(0)
+    return avgText to range
+}
 
 fun calculateGear(speed: Float, rpm: Float, settings: AppSettings): String {
     if (speed < 2f) return "N"
