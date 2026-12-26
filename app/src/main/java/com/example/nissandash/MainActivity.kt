@@ -1,5 +1,6 @@
 ﻿package com.example.nissandash
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -10,9 +11,11 @@ import android.graphics.drawable.ColorDrawable
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
-import androidx.activity.compose.setContent
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -135,13 +138,30 @@ fun DashboardScreen() {
     val coroutineScope = rememberCoroutineScope()
 
     val consultManager = remember { ConsultManager(context) }
-    DisposableEffect(consultManager) {
+    val gpsProvider = remember { GpsSpeedProvider(context) }
+    DisposableEffect(consultManager, gpsProvider) {
         onDispose {
+            gpsProvider.stop()
             consultManager.close()
         }
     }
 
     val realData by consultManager.data.collectAsState()
+    var useGpsSpeed by remember { mutableStateOf(prefs.getBoolean("gpsSpeed", true)) }
+    val requestLocationPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted && useGpsSpeed) gpsProvider.start()
+    }
+    LaunchedEffect(useGpsSpeed) {
+        if (!useGpsSpeed) {
+            gpsProvider.stop()
+        } else if (gpsProvider.hasPermission()) {
+            gpsProvider.start()
+        } else {
+            requestLocationPermission.launch(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+    }
 
     val activeDtcCodes = remember { mutableStateListOf<String>() }
     var isReadingDtc by remember { mutableStateOf(false) }
@@ -191,6 +211,7 @@ fun DashboardScreen() {
     val latestState by rememberUpdatedState(state)
     val latestMode by rememberUpdatedState(mode)
     val latestDemoMode by rememberUpdatedState(isDemoMode)
+    val latestUseGpsSpeed by rememberUpdatedState(useGpsSpeed)
 
     val isNightMode = when (nightModeSetting) {
         "day" -> false
@@ -272,6 +293,7 @@ fun DashboardScreen() {
             val rd = latestRealData
             val s = latestSettings
             val demo = latestDemoMode
+            val gpsSpeed = if (latestUseGpsSpeed) gpsProvider.freshSpeedKmh() else null
             val newSource = when {
                 rd.isConnected -> "usb"
                 demo -> "demo"
@@ -286,8 +308,10 @@ fun DashboardScreen() {
             }
 
             if (rd.isConnected) {
-                val gear = calculateGear(rd.speed, rd.rpm, s)
-                val distFrame = (rd.speed / 3600f) * dt
+                // GPS даёт скорость чаще и плавнее; при потере фикса — скорость из ЭБУ.
+                val displaySpeed = gpsSpeed ?: rd.speed
+                val gear = calculateGear(displaySpeed, rd.rpm, s)
+                val distFrame = (displaySpeed / 3600f) * dt
                 sessionDist += distFrame
                 odo += distFrame
                 trip += distFrame
@@ -299,9 +323,16 @@ fun DashboardScreen() {
                 avgText = avg
                 rangeVal = range
 
+                if (gpsSpeed != null && saveCounter % 600 == 0) {
+                    LogManager.log(
+                        "GpsSpeed",
+                        "GPS ${String.format(Locale.US, "%.1f", gpsSpeed)} km/h (ECU ${rd.speed.toInt()})"
+                    )
+                }
+
                 state = latestState.copy(
                     rpm = rd.rpm.coerceAtLeast(0f),
-                    speed = rd.speed.coerceAtLeast(0f),
+                    speed = displaySpeed.coerceAtLeast(0f),
                     coolant = rd.coolant,
                     batt = rd.batt,
                     gear = gear,
@@ -454,6 +485,34 @@ fun DashboardScreen() {
                                         else -> "auto"
                                     }
                                     prefs.edit().putString("nightMode", nightModeSetting).apply()
+                                }
+                                .padding(horizontal = 6.dp, vertical = 4.dp)
+                        )
+
+                        val gpsState = when {
+                            !useGpsSpeed -> "GPS×"
+                            !gpsProvider.hasPermission() -> "GPS!"
+                            gpsProvider.isFresh -> "GPS"
+                            else -> "GPS…"
+                        }
+                        val gpsColor = when {
+                            !useGpsSpeed -> Color.Gray
+                            !gpsProvider.hasPermission() -> VfdRed
+                            gpsProvider.isFresh -> VfdGreen
+                            else -> VfdAmber
+                        }
+                        Text(
+                            text = gpsState,
+                            color = gpsColor,
+                            fontSize = 10.sp,
+                            modifier = Modifier
+                                .border(1.dp, if (useGpsSpeed) gpsColor else BorderColor, BoxShape)
+                                .clickable {
+                                    useGpsSpeed = !useGpsSpeed
+                                    prefs.edit().putBoolean("gpsSpeed", useGpsSpeed).apply()
+                                    if (useGpsSpeed && !gpsProvider.hasPermission()) {
+                                        requestLocationPermission.launch(Manifest.permission.ACCESS_FINE_LOCATION)
+                                    }
                                 }
                                 .padding(horizontal = 6.dp, vertical = 4.dp)
                         )
