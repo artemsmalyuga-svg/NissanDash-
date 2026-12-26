@@ -176,7 +176,8 @@ fun DashboardScreen() {
 
     var state by remember { mutableStateOf(DashState()) }
     var mode by remember { mutableStateOf("idle") } // idle / rev / drive
-    var isNightMode by remember { mutableStateOf(false) }
+    // Авто (по времени суток), с ручным переопределением: авто → день → ночь → авто
+    var nightModeSetting by remember { mutableStateOf(prefs.getString("nightMode", "auto") ?: "auto") }
     var showSettings by remember { mutableStateOf(false) }
     var showLog by remember { mutableStateOf(false) }
 
@@ -190,6 +191,12 @@ fun DashboardScreen() {
     val latestState by rememberUpdatedState(state)
     val latestMode by rememberUpdatedState(mode)
     val latestDemoMode by rememberUpdatedState(isDemoMode)
+
+    val isNightMode = when (nightModeSetting) {
+        "day" -> false
+        "night" -> true
+        else -> isNightTime()
+    }
 
     val vfdColor = if (isNightMode) Color(0xFF7A8B99) else VfdMain
     val vfdGlowColor = if (isNightMode) Color(0x00FFFFFF) else VfdGlow
@@ -429,13 +436,25 @@ fun DashboardScreen() {
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        val nightLabel = when (nightModeSetting) {
+                            "day" -> "День"
+                            "night" -> "Ночь"
+                            else -> if (isNightMode) "Авто·Ночь" else "Авто·День"
+                        }
                         Text(
-                            "День/Ночь",
-                            color = Color.Gray,
+                            nightLabel,
+                            color = if (nightModeSetting == "auto") Color.Gray else VfdAmber,
                             fontSize = 10.sp,
                             modifier = Modifier
-                                .border(1.dp, BorderColor, BoxShape)
-                                .clickable { isNightMode = !isNightMode }
+                                .border(1.dp, if (nightModeSetting == "auto") BorderColor else VfdAmber, BoxShape)
+                                .clickable {
+                                    nightModeSetting = when (nightModeSetting) {
+                                        "auto" -> "day"
+                                        "day" -> "night"
+                                        else -> "auto"
+                                    }
+                                    prefs.edit().putString("nightMode", nightModeSetting).apply()
+                                }
                                 .padding(horizontal = 6.dp, vertical = 4.dp)
                         )
 
@@ -966,6 +985,12 @@ fun DashboardScreen() {
 }
 
 // --- Вспомогательные функции и UI ---
+
+/** Ночной режим по местному времени: с 20:00 до 07:00. */
+fun isNightTime(now: Date = Date()): Boolean {
+    val hour = SimpleDateFormat("H", Locale.getDefault()).format(now).toIntOrNull() ?: 7
+    return hour >= 20 || hour < 7
+}
 
 /** Мгновенный расход (л/ч) по длительности импульса форсунок Consult 1.
  *  В 4-тактном ДВС каждый цилиндр впрыскивает 1 раз за 2 оборота:
