@@ -159,31 +159,36 @@ class ConsultManager(private val context: Context) {
     }
 
     private suspend fun initEcu(p: UsbSerialPort): Boolean = portMutex.withLock {
-        stopStream(p)
-        drainInput(p)
         val initCmd = byteArrayOf(0xFF.toByte(), 0xFF.toByte(), 0xEF.toByte())
-        LogManager.log(tag, "-> INIT ${bytesToHex(initCmd)}")
-        p.write(initCmd, 1000)
+        // Spec notes init sometimes needs to be sent more than once.
+        for (attempt in 1..3) {
+            stopStream(p)
+            drainInput(p)
+            LogManager.log(tag, "-> INIT ${bytesToHex(initCmd)} (attempt $attempt)")
+            p.write(initCmd, 1000)
 
-        val out = ArrayList<Int>(8)
-        val deadline = System.currentTimeMillis() + 500L
-        while (System.currentTimeMillis() < deadline) {
-            val remaining = (deadline - System.currentTimeMillis()).toInt().coerceAtLeast(1)
-            val n = try {
-                p.read(readBuffer, readBuffer.size, minOf(remaining, 100))
-            } catch (_: Exception) {
-                0
+            val out = ArrayList<Int>(8)
+            val deadline = System.currentTimeMillis() + 400L
+            while (System.currentTimeMillis() < deadline) {
+                val remaining = (deadline - System.currentTimeMillis()).toInt().coerceAtLeast(1)
+                val n = try {
+                    p.read(readBuffer, readBuffer.size, minOf(remaining, 100))
+                } catch (_: Exception) {
+                    0
+                }
+                if (n > 0) {
+                    for (i in 0 until n) out.add(readBuffer[i].toInt() and 0xFF)
+                    // EF -> 10 (generic), ED -> 12 (A32); some ECUs prepend 00 00.
+                    if (out.contains(0x10) || out.contains(0x12)) break
+                } else if (out.isNotEmpty()) {
+                    break
+                }
             }
-            if (n > 0) {
-                for (i in 0 until n) out.add(readBuffer[i].toInt() and 0xFF)
-                // EF -> 10 (generic), ED -> 12 (A32); some ECUs prepend 00 00.
-                if (out.contains(0x10) || out.contains(0x12)) break
-            } else if (out.isNotEmpty()) {
-                break
-            }
+            LogManager.log(tag, "<- INIT (${out.size}b): ${bytesToHex(ByteArray(out.size) { out[it].toByte() })}")
+            if (out.contains(0x10) || out.contains(0x12)) return@withLock true
+            delay(150)
         }
-        LogManager.log(tag, "<- INIT (${out.size}b): ${bytesToHex(ByteArray(out.size) { out[it].toByte() })}")
-        out.contains(0x10) || out.contains(0x12)
+        false
     }
 
     private fun startPolling() {
@@ -197,7 +202,9 @@ class ConsultManager(private val context: Context) {
             while (isActive && _data.value.isConnected) {
                 val loopStart = System.currentTimeMillis()
                 try {
+                    val snapshotStart = System.currentTimeMillis()
                     val snapshot = readLiveSnapshot()
+                    val cycleMs = System.currentTimeMillis() - snapshotStart
                     if (snapshot != null) {
                         consecutiveFailures = 0
                         _data.value = snapshot.copy(isConnected = true)
@@ -207,7 +214,8 @@ class ConsultManager(private val context: Context) {
                             LogManager.log(
                                 tag,
                                 "Live: rpm=${snapshot.rpm.toInt()} speed=${snapshot.speed.toInt()} " +
-                                    "coolant=${snapshot.coolant.toInt()} batt=${String.format("%.1f", snapshot.batt)}"
+                                    "coolant=${snapshot.coolant.toInt()} batt=${String.format("%.1f", snapshot.batt)} " +
+                                    "cycle=${cycleMs}ms"
                             )
                         }
                     } else {
@@ -341,10 +349,11 @@ class ConsultManager(private val context: Context) {
     /** Send 30 and drain until CF/FE ack or silence. Call before every command. */
     private fun stopStream(p: UsbSerialPort) {
         try {
-            p.write(byteArrayOf(0x30.toByte()), 300)
-            val deadline = System.currentTimeMillis() + 220L
+            p.write(byteArrayOf(0x30.toByte()), 200)
+            val deadline = System.currentTimeMillis() + 100L
             while (System.currentTimeMillis() < deadline) {
-                val n = p.read(readBuffer, readBuffer.size, 60)
+                val remaining = (deadline - System.currentTimeMillis()).toInt().coerceAtLeast(1)
+                val n = p.read(readBuffer, readBuffer.size, minOf(remaining, 40))
                 if (n <= 0) break
                 var sawAck = false
                 for (i in 0 until n) {
@@ -403,8 +412,8 @@ class ConsultManager(private val context: Context) {
 
     private fun drainInput(p: UsbSerialPort) {
         try {
-            repeat(3) {
-                val n = p.read(readBuffer, readBuffer.size, 20)
+            repeat(2) {
+                val n = p.read(readBuffer, readBuffer.size, 15)
                 if (n <= 0) return
             }
         } catch (_: Exception) {
