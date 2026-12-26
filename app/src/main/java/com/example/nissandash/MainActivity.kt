@@ -8,7 +8,10 @@ import android.content.res.Configuration
 import android.graphics.Color as AndroidColor
 import android.graphics.drawable.ColorDrawable
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -80,6 +83,15 @@ class MainActivity : ComponentActivity() {
 
         window.setBackgroundDrawable(ColorDrawable(AndroidColor.BLACK))
         window.decorView.setBackgroundColor(AndroidColor.BLACK)
+
+        // Экран не гаснет, пока дашборд на переднем плане; в фоне флаг снимается.
+        lifecycle.addObserver(LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                Lifecycle.Event.ON_PAUSE -> window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                else -> Unit
+            }
+        })
 
         setContent {
             Surface(modifier = Modifier.fillMaxSize(), color = Color.Black) {
