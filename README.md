@@ -46,13 +46,15 @@ Nissan Consult 1 (DDL1) — обмен по принципу «запрос → 
 USB drivers found: 1
 Device: /dev/bus/usb/001/002 VID:1027 PID:24577
 Port opened (9600 8N1)
--> INIT FF FF EF
-<- INIT (3b): 00 00 10
+-> INIT FF FF EF (attempt 1)
+<- INIT (1b): 10
 ECU init OK
 Polling started
 -> LIVE 5A 00 5A 01 5A 0B 5A 08 5A 0C F0
-<- FRAME FF 05 12 34 00 46 60
-Live: rpm=... speed=... coolant=... batt=...
+<- FRAME FF 05 00 73 00 3A B2 (echo A5 00 A5 01 A5 0B A5 08 A5 0C)
+Live: rpm=1437 speed=0 coolant=8 batt=14.2 cycle=...ms
+-> DTC D1 F0
+<- DTC (2b): FF 02 55 00
 ```
 
 ## Сборка и установка
