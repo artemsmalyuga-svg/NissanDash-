@@ -59,7 +59,8 @@ class ConsultManager(private val context: Context) {
     // 14/15 = injector LH pulse (ms = word/100), 22/23 = injector RH pulse.
     private val coreRegisters = intArrayOf(0x00, 0x01, 0x0B, 0x08, 0x0C)
     private val extendedRegisters = intArrayOf(0x00, 0x01, 0x0B, 0x08, 0x0C, 0x14, 0x15, 0x22, 0x23)
-    private var useExtended = true
+    // ЭБУ может отдать 5 (без форсунок), 7 (только LH) или 9 (LH+RH) значений.
+    private var requestedRegCount = extendedRegisters.size
     private var extendedFailures = 0
 
     private val permissionReceiver = object : BroadcastReceiver() {
@@ -264,7 +265,7 @@ class ConsultManager(private val context: Context) {
         val p = port ?: return@withLock null
 
         for (attempt in 1..2) {
-            val regs = if (useExtended) extendedRegisters else coreRegisters
+            val regs = extendedRegisters.copyOfRange(0, requestedRegCount)
             val cmd = ByteArray(regs.size * 2 + 1)
             var idx = 0
             for (reg in regs) {
@@ -277,13 +278,12 @@ class ConsultManager(private val context: Context) {
             p.write(cmd, 500)
             val frame = readFrame(p, 900)
             stopStream(p)
-            val coreOnly = useExtended && frame?.count == coreRegisters.size
-            if (frame == null || (frame.count != regs.size && !coreOnly)) {
-                if (useExtended) {
+            if (frame == null || frame.count < coreRegisters.size || frame.count > extendedRegisters.size) {
+                if (requestedRegCount > coreRegisters.size) {
                     extendedFailures++
                     if (extendedFailures >= 3) {
-                        useExtended = false
-                        LogManager.log(tag, "Injector registers unsupported: falling back to core registers")
+                        requestedRegCount = coreRegisters.size
+                        LogManager.log(tag, "Injector registers unsupported: using core registers only")
                     }
                 }
                 val now = System.currentTimeMillis()
@@ -297,9 +297,9 @@ class ConsultManager(private val context: Context) {
                 }
                 continue
             }
-            if (coreOnly) {
-                useExtended = false
-                LogManager.log(tag, "ECU returned only ${coreRegisters.size} values: injector registers unsupported")
+            if (frame.count != requestedRegCount) {
+                LogManager.log(tag, "ECU returned ${frame.count} values (requested ${requestedRegCount})")
+                requestedRegCount = frame.count
             }
             extendedFailures = 0
 
@@ -308,11 +308,13 @@ class ConsultManager(private val context: Context) {
             val speed = v[2] * 2f
             val coolant = (v[3] - 50).toFloat()
             val batt = v[4] * 80 / 1000f
-            val injPulseMs = if (v.size >= 9) {
-                val lh = ((v[5] shl 8) or v[6]) / 100f
-                val rh = ((v[7] shl 8) or v[8]) / 100f
-                (lh + rh) / 2f
-            } else 0f
+            val lhPulse = if (v.size >= 7) ((v[5] shl 8) or v[6]) / 100f else 0f
+            val rhPulse = if (v.size >= 9) ((v[7] shl 8) or v[8]) / 100f else 0f
+            val injPulseMs = when {
+                v.size >= 9 -> (lhPulse + rhPulse) / 2f
+                v.size >= 7 -> lhPulse
+                else -> 0f
+            }
             val now = System.currentTimeMillis()
             if (!frameLogged || now - lastRawLogAtMs > 3000L) {
                 frameLogged = true
@@ -457,7 +459,7 @@ class ConsultManager(private val context: Context) {
         pollJob?.cancel()
         connectJob?.cancel()
         isConnecting = false
-        useExtended = true
+        requestedRegCount = extendedRegisters.size
         extendedFailures = 0
         _data.value = RealData(isConnected = false)
         disconnectPortOnly()

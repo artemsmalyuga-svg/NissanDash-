@@ -106,6 +106,7 @@ class MainActivity : ComponentActivity() {
 
 data class AppSettings(
     val tankCapacity: Float = 50f,
+    val fuelFactor: Float = 1.2f,
     val injectorCcMin: Float = 250f,
     val cylinders: Int = 4,
     val tireWidth: Float = 195f,
@@ -175,6 +176,7 @@ fun DashboardScreen() {
         mutableStateOf(
             AppSettings(
                 tankCapacity = prefs.getFloat("tank", 50f),
+                fuelFactor = prefs.getFloat("fuelFactor", 1.2f),
                 injectorCcMin = prefs.getFloat("injCc", 250f),
                 cylinders = prefs.getInt("cyl", 4),
                 tireWidth = prefs.getFloat("tireW", 195f),
@@ -200,6 +202,7 @@ fun DashboardScreen() {
     var nightModeSetting by remember { mutableStateOf(prefs.getString("nightMode", "auto") ?: "auto") }
     var showSettings by remember { mutableStateOf(false) }
     var showLog by remember { mutableStateOf(false) }
+    var prefsRevision by remember { mutableIntStateOf(0) }
 
     val dateFormat = remember { SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()) }
     var lastDateStr by remember { mutableStateOf(dateFormat.format(Date()).substring(0, 10)) }
@@ -212,6 +215,7 @@ fun DashboardScreen() {
     val latestMode by rememberUpdatedState(mode)
     val latestDemoMode by rememberUpdatedState(isDemoMode)
     val latestUseGpsSpeed by rememberUpdatedState(useGpsSpeed)
+    val latestPrefsRevision by rememberUpdatedState(prefsRevision)
 
     val isNightMode = when (nightModeSetting) {
         "day" -> false
@@ -239,8 +243,7 @@ fun DashboardScreen() {
                 speed = 0f,
                 gear = "N",
                 coolant = 0f,
-                batt = 0f,
-                trip = 0f
+                batt = 0f
             )
         }
     }
@@ -260,6 +263,10 @@ fun DashboardScreen() {
         var avgText = latestState.avgCons
         var rangeVal = latestState.range
         var lastFrameNs = 0L
+        var lastPrefsRevision = 0
+        var prevSpeed = 0f
+        var smoothAccel = 0f
+        var fallbackWarned = false
 
         while (true) {
             val frameNs = withFrameNanos { it }
@@ -282,12 +289,11 @@ fun DashboardScreen() {
                 lastDateStr = currentDate
             }
 
-            // Синхронизация с внешними изменениями (настройки/ручной ввод)
-            fuel = latestFuel
-            odo = latestOdo
-            // Если пользователь менял trip через состояние (например после сброса дня), берем актуальный
-            if (abs(latestState.trip - trip) > 50f) {
-                trip = latestState.trip
+            // Синхронизация только при ручном изменении настроек, чтобы не терять накопленный пробег
+            if (latestPrefsRevision != lastPrefsRevision) {
+                lastPrefsRevision = latestPrefsRevision
+                fuel = latestFuel
+                odo = latestOdo
             }
 
             val rd = latestRealData
@@ -310,13 +316,26 @@ fun DashboardScreen() {
             if (rd.isConnected) {
                 // GPS даёт скорость чаще и плавнее; при потере фикса — скорость из ЭБУ.
                 val displaySpeed = gpsSpeed ?: rd.speed
+                val rawAccel = ((displaySpeed - prevSpeed) / 3.6f) / dt.coerceAtLeast(0.016f)
+                prevSpeed = displaySpeed
+                smoothAccel += (rawAccel.coerceIn(-3f, 3f) - smoothAccel) * 0.15f
+
                 val gear = calculateGear(displaySpeed, rd.rpm, s)
                 val distFrame = (displaySpeed / 3600f) * dt
                 sessionDist += distFrame
                 odo += distFrame
                 trip += distFrame
 
-                val fuelUsed = fuelFlowLph(rd.rpm, rd.injPulseMs, s.cylinders, s.injectorCcMin) * (dt / 3600f)
+                val flowLph = if (rd.injPulseMs > 0f) {
+                    fuelFlowLph(rd.rpm, rd.injPulseMs, s.cylinders, s.injectorCcMin)
+                } else {
+                    if (!fallbackWarned) {
+                        fallbackWarned = true
+                        LogManager.log("Fuel", "Injector pulse unavailable, using estimated flow (factor=${s.fuelFactor})")
+                    }
+                    estimatedFlowLph(rd.rpm, displaySpeed, smoothAccel, rd.coolant, s.fuelFactor)
+                }
+                val fuelUsed = flowLph * (dt / 3600f)
                 sessionFuel += fuelUsed
                 fuel = (fuel - fuelUsed).coerceAtLeast(0f)
                 val (avg, range) = avgAndRange(sessionDist, sessionFuel, fuel)
@@ -415,8 +434,8 @@ fun DashboardScreen() {
                 state = latestState.copy(time = currentTime, trip = trip, avgCons = avgText, range = rangeVal)
             }
 
-            // Сохраняем ODO/топливо периодически (~раз в секунду при 60 fps)
-            if (saveCounter % 60 == 0) {
+            // Сохраняем ODO/топливо чаще (~2 раза в секунду), чтобы не терять короткие поездки
+            if (saveCounter % 30 == 0) {
                 currentFuel = fuel
                 currentOdo = odo
                 prefs.edit()
@@ -638,7 +657,8 @@ fun DashboardScreen() {
                         (currentFuel / settings.tankCapacity.coerceAtLeast(1f)).coerceIn(0f, 1f),
                         vfdColor,
                         Modifier.height(tachHeight + 30.dp),
-                        if (isLowFuel) VfdAmber else Color.LightGray
+                        if (isLowFuel) VfdAmber else Color.LightGray,
+                        String.format(Locale.US, "%.1f л", currentFuel)
                     )
 
                     Box(
@@ -692,7 +712,7 @@ fun DashboardScreen() {
                     InfoCell("AVG", state.avgCons, Modifier.weight(1f), textStyle)
                     InfoCell("RANGE", "${state.range}", Modifier.weight(1f), textStyle)
                     InfoCell("TRIP", String.format(Locale.US, "%.1f", state.trip), Modifier.weight(1f), textStyle)
-                    InfoCell("ODO", "${currentOdo.toInt()}", Modifier.weight(1.3f), textStyle)
+                    InfoCell("ODO", String.format(Locale.US, "%.1f", currentOdo), Modifier.weight(1.3f), textStyle)
                     InfoCell("TIME", state.time, Modifier.weight(1f), textStyle)
                 }
 
@@ -972,6 +992,7 @@ fun DashboardScreen() {
                         val v = newVal.coerceAtLeast(0f)
                         currentOdo = v
                         prefs.edit().putFloat("savedOdo", v).apply()
+                        prefsRevision++
                     }
                 }
 
@@ -985,6 +1006,12 @@ fun DashboardScreen() {
                         val v = newVal.coerceIn(0f, settings.tankCapacity)
                         currentFuel = v
                         prefs.edit().putFloat("currentFuel", v).apply()
+                        prefsRevision++
+                    }
+                    SettingsField("Коэф. расхода (оценка)", settings.fuelFactor) { newVal ->
+                        val v = newVal.coerceIn(0.4f, 2.5f)
+                        settings = settings.copy(fuelFactor = v)
+                        prefs.edit().putFloat("fuelFactor", v).apply()
                     }
                     SettingsField("Форсунки (сс/мин)", settings.injectorCcMin) { newVal ->
                         val v = newVal.coerceIn(50f, 1000f)
@@ -1057,6 +1084,27 @@ fun isNightTime(now: Date = Date()): Boolean {
 fun fuelFlowLph(rpm: Float, injPulseMs: Float, cylinders: Int, injectorCcMin: Float): Float {
     if (rpm <= 0f || injPulseMs <= 0f || cylinders <= 0 || injectorCcMin <= 0f) return 0f
     return rpm * cylinders * injPulseMs * injectorCcMin / 2_000_000f
+}
+
+/** Резервная оценка расхода (л/ч), если ЭБУ не отдаёт импульс форсунок.
+ *  Холостой ход ~0,7 л/ч; на ходу — база 3,2 л/100 км + 1,8 л/100 км на 1000 об/мин
+ *  + надбавка за разгон и прогрев. fuelFactor калибруется по реальным заправкам. */
+fun estimatedFlowLph(
+    rpm: Float,
+    speedKmh: Float,
+    accelMps2: Float,
+    coolantC: Float,
+    fuelFactor: Float
+): Float {
+    if (rpm <= 0f) return 0f
+    val warm = if (coolantC < 60f) 1.25f else 1f
+    val flow = if (speedKmh < 2f) {
+        0.7f * (rpm / 850f).coerceIn(0.4f, 2.5f) * warm
+    } else {
+        val lPer100 = 3.2f + 1.8f * (rpm / 1000f) + 10f * accelMps2.coerceIn(0f, 2.5f)
+        (lPer100 / 100f) * speedKmh * warm
+    }
+    return (flow * fuelFactor.coerceIn(0.4f, 2.5f)).coerceAtLeast(0f)
 }
 
 /** Средний расход за поездку (л/100 км) и запас хода (км). */
@@ -1200,12 +1248,13 @@ fun VerticalGauge(
     value: Float,
     color: Color,
     modifier: Modifier = Modifier,
-    titleColor: Color = Color.LightGray
+    titleColor: Color = Color.LightGray,
+    footer: String? = null
 ) {
     val segments = 10
     Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = modifier) {
         Text(title, color = titleColor, fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(bottom = 4.dp))
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxHeight()) {
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxHeight().weight(1f)) {
             Column(
                 modifier = Modifier
                     .width(26.dp)
@@ -1227,6 +1276,9 @@ fun VerticalGauge(
                     )
                 }
             }
+        }
+        if (footer != null) {
+            Text(footer, color = color, fontSize = 9.sp, modifier = Modifier.padding(top = 2.dp))
         }
     }
 }
