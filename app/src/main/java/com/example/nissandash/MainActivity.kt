@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -47,6 +48,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -190,6 +192,8 @@ fun DashboardScreen() {
     var isReadingDtc by remember { mutableStateOf(false) }
     var showDiagnostics by remember { mutableStateOf(false) }
     var showTrips by remember { mutableStateOf(false) }
+    var showRefuel by remember { mutableStateOf(false) }
+    var refuelLiters by remember { mutableStateOf("") }
     var tripHistory by remember { mutableStateOf(loadTripHistory(prefs)) }
     var scanState by remember { mutableStateOf<ScanUiState?>(null) }
     var refuelToken by remember { mutableIntStateOf(0) }
@@ -272,13 +276,24 @@ fun DashboardScreen() {
         LogManager.log("Trip", "Saved ${"%.1f".format(rec.distKm)} km, ${"%.2f".format(rec.fuelL)} l, ${rec.minutes} min")
     }
 
-    val doRefuel = {
+    val applyRefuel = { added: Float ->
         val tank = settings.tankCapacity
-        currentFuel = tank
-        prefs.edit().putFloat("currentFuel", tank).apply()
+        val actualAdded = added.coerceIn(0f, (tank - currentFuel).coerceAtLeast(0f))
+        val newFuel = currentFuel + actualAdded
+        currentFuel = newFuel
+        prefs.edit().putFloat("currentFuel", newFuel).apply()
         prefsRevision++
         refuelToken++
-        LogManager.log("Fuel", "Refuel: filled to $tank l, trip session reset")
+        showRefuel = false
+        refuelLiters = ""
+        LogManager.log(
+            "Fuel",
+            "Refuel +${String.format(Locale.US, "%.2f", actualAdded)} l -> ${String.format(Locale.US, "%.1f", newFuel)} l, trip saved/reset"
+        )
+    }
+    val openRefuel = {
+        refuelLiters = ""
+        showRefuel = true
     }
 
     val latestRealData by rememberUpdatedState(realData)
@@ -751,7 +766,7 @@ fun DashboardScreen() {
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier
                             .border(1.dp, VfdAmber, BoxShape)
-                            .clickable { doRefuel() }
+                            .clickable { openRefuel() }
                             .padding(horizontal = 6.dp, vertical = 3.dp)
                     )
                     if (realData.isConnected || isDemoMode) {
@@ -1338,6 +1353,91 @@ fun DashboardScreen() {
         }
     }
 
+    // ===== Окно заправки =====
+    if (showRefuel) {
+        Dialog(onDismissRequest = { showRefuel = false }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFF111111), RoundedCornerShape(8.dp))
+                    .border(2.dp, VfdAmber, RoundedCornerShape(8.dp))
+                    .padding(16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text("Заправка", color = VfdAmber, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    String.format(Locale.US, "Сейчас в баке: %.1f л из %.0f л", currentFuel, settings.tankCapacity),
+                    color = Color.LightGray,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(vertical = 8.dp)
+                )
+                val addedLiters = refuelLiters.replace(',', '.').toFloatOrNull() ?: 0f
+                val projected = (currentFuel + addedLiters.coerceAtLeast(0f))
+                    .coerceIn(0f, settings.tankCapacity)
+                OutlinedTextField(
+                    value = refuelLiters,
+                    onValueChange = { refuelLiters = it },
+                    label = { Text("Долито (л)", color = Color.Gray, fontSize = 12.sp) },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = TextFieldDefaults.colors(
+                        focusedTextColor = VfdMain,
+                        unfocusedTextColor = VfdMain,
+                        focusedContainerColor = Color.Black,
+                        unfocusedContainerColor = Color.Black,
+                        focusedIndicatorColor = VfdAmber,
+                        unfocusedIndicatorColor = BorderColor
+                    )
+                )
+                Text(
+                    String.format(Locale.US, "Станет в баке: %.1f л", projected),
+                    color = VfdAmber,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(vertical = 8.dp)
+                )
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        "До полного",
+                        color = Color.Black,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier
+                            .weight(1f)
+                            .background(VfdMain, RoundedCornerShape(4.dp))
+                            .clickable { applyRefuel(settings.tankCapacity - currentFuel) }
+                            .padding(vertical = 10.dp),
+                        textAlign = TextAlign.Center
+                    )
+                    Text(
+                        "Сохранить",
+                        color = Color.Black,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier
+                            .weight(1f)
+                            .background(VfdAmber, RoundedCornerShape(4.dp))
+                            .clickable { applyRefuel(addedLiters) }
+                            .padding(vertical = 10.dp),
+                        textAlign = TextAlign.Center
+                    )
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    "Отмена",
+                    color = Color.Gray,
+                    fontSize = 12.sp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, BorderColor, RoundedCornerShape(4.dp))
+                        .clickable { showRefuel = false }
+                        .padding(vertical = 10.dp),
+                    textAlign = TextAlign.Center
+                )
+            }
+        }
+    }
+
     // ===== Окно настроек =====
     if (showSettings) {
         Dialog(onDismissRequest = { showSettings = false }) {
@@ -1380,14 +1480,14 @@ fun DashboardScreen() {
                         prefsRevision++
                     }
                     Text(
-                        "Заправился (полный бак = ${String.format(Locale.US, "%.0f", settings.tankCapacity)} л)",
+                        "Заправиться...",
                         color = Color.Black,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier
                             .fillMaxWidth()
                             .background(VfdAmber, RoundedCornerShape(4.dp))
-                            .clickable { doRefuel() }
+                            .clickable { openRefuel() }
                             .padding(vertical = 10.dp),
                         textAlign = TextAlign.Center
                     )
