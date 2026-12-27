@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.hardware.usb.UsbManager
 import android.os.Build
+import android.hardware.usb.UsbDevice
 import com.hoho.android.usbserial.driver.UsbSerialPort
 import com.hoho.android.usbserial.driver.UsbSerialProber
 import kotlinx.coroutines.*
@@ -23,6 +24,17 @@ data class RealData(
     val injPulseMs: Float = 0f,
     val isConnected: Boolean = false
 )
+
+data class LinkStats(
+    val framesOk: Long = 0L,
+    val framesFailed: Long = 0L,
+    val framesPerSec: Float = 0f,
+    val lastFrameAtMs: Long = 0L,
+    val lastError: String = "",
+    val reconnecting: Boolean = false
+)
+
+data class RegisterProbe(val reg: Int, val value: Int?, val label: String)
 
 /**
  * Consult 1 (DDL1) request/response protocol:
@@ -41,10 +53,14 @@ class ConsultManager(private val context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
     private val _data = MutableStateFlow(RealData())
     val data: StateFlow<RealData> = _data
+    private val _linkStats = MutableStateFlow(LinkStats())
+    val linkStats: StateFlow<LinkStats> = _linkStats
+    private val _dtcCodes = MutableStateFlow<List<String>>(emptyList())
+    val dtcCodes: StateFlow<List<String>> = _dtcCodes
 
     private val tag = "ConsultUSB"
     private val actionUsbPermission = "com.example.nissandash.USB_PERMISSION"
-    private var permissionReceiverRegistered = false
+    private var usbReceiverRegistered = false
     private var pendingConnectCallback: ((Boolean) -> Unit)? = null
     private val readBuffer = ByteArray(256)
     private val portMutex = Mutex()
@@ -53,6 +69,8 @@ class ConsultManager(private val context: Context) {
     private var lastRawLogAtMs = 0L
     private var frameLogged = false
     @Volatile private var isConnecting = false
+    @Volatile private var manualDisconnect = false
+    private var autoRetryCount = 0
 
     // Registers needed for the dashboard, in frame order.
     // 00/01 = RPM, 0B = speed, 08 = coolant, 0C = battery,
@@ -63,18 +81,27 @@ class ConsultManager(private val context: Context) {
     private var requestedRegCount = extendedRegisters.size
     private var extendedFailures = 0
 
-    private val permissionReceiver = object : BroadcastReceiver() {
+    private val usbReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action != actionUsbPermission) return
-            val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
-            val callback = pendingConnectCallback
-            pendingConnectCallback = null
-            if (granted) {
-                LogManager.log(tag, "USB permission granted, retrying connection")
-                connectInternal(callback ?: {})
-            } else {
-                LogManager.log(tag, "USB permission denied")
-                callback?.invoke(false)
+            when (intent?.action) {
+                actionUsbPermission -> {
+                    val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
+                    val callback = pendingConnectCallback
+                    pendingConnectCallback = null
+                    if (granted) {
+                        LogManager.log(tag, "USB permission granted, retrying connection")
+                        connectInternal(callback ?: {})
+                    } else {
+                        LogManager.log(tag, "USB permission denied")
+                        callback?.invoke(false)
+                    }
+                }
+                UsbManager.ACTION_USB_DEVICE_DETACHED -> {
+                    @Suppress("DEPRECATION")
+                    val detached: UsbDevice? = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+                    LogManager.log(tag, "USB detached: ${detached?.deviceName ?: "unknown"}")
+                    disconnect()
+                }
             }
         }
     }
@@ -85,12 +112,15 @@ class ConsultManager(private val context: Context) {
             onResult(_data.value.isConnected)
             return
         }
+        manualDisconnect = false
+        autoRetryCount = 0
         connectInternal(onResult)
     }
 
     private fun connectInternal(onResult: (Boolean) -> Unit) {
         ensureReceiverRegistered()
         isConnecting = true
+        _linkStats.value = _linkStats.value.copy(reconnecting = autoRetryCount > 0)
 
         val usbManager = appContext.getSystemService(Context.USB_SERVICE) as UsbManager
         val drivers = UsbSerialProber.getDefaultProber().findAllDrivers(usbManager)
@@ -142,16 +172,20 @@ class ConsultManager(private val context: Context) {
 
                 if (initEcu(serialPort)) {
                     LogManager.log(tag, "ECU init OK")
+                    autoRetryCount = 0
                     _data.value = _data.value.copy(isConnected = true)
+                    _linkStats.value = _linkStats.value.copy(reconnecting = false, lastError = "")
                     isConnecting = false
                     withContext(Dispatchers.Main) { onResult(true) }
                     startPolling()
+                    readDtcAuto()
                 } else {
                     LogManager.log(tag, "ECU init failed (no valid response)")
                     disconnectPortOnly()
                     _data.value = _data.value.copy(isConnected = false)
                     isConnecting = false
                     withContext(Dispatchers.Main) { onResult(false) }
+                    scheduleAutoReconnect("ECU init failed")
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -161,6 +195,34 @@ class ConsultManager(private val context: Context) {
                 _data.value = _data.value.copy(isConnected = false)
                 isConnecting = false
                 withContext(Dispatchers.Main) { onResult(false) }
+                scheduleAutoReconnect("Connect error: ${e.message}")
+            }
+        }
+    }
+
+    /** Ограниченный авто-повтор при сбое связи (не при ручном отключении и не при отсоединении кабеля). */
+    private fun scheduleAutoReconnect(reason: String) {
+        if (manualDisconnect || autoRetryCount >= 3) {
+            if (autoRetryCount >= 3) LogManager.log(tag, "Auto-reconnect stopped after 3 attempts ($reason)")
+            _linkStats.value = _linkStats.value.copy(reconnecting = false, lastError = reason)
+            return
+        }
+        autoRetryCount++
+        LogManager.log(tag, "Auto-reconnect $autoRetryCount/3 in 1.2s ($reason)")
+        _linkStats.value = _linkStats.value.copy(reconnecting = true, lastError = reason)
+        scope.launch {
+            delay(1200)
+            if (!manualDisconnect && !_data.value.isConnected && !isConnecting) connectInternal({})
+        }
+    }
+
+    private fun readDtcAuto() {
+        scope.launch {
+            delay(400)
+            val codes = getDtcCodes()
+            if (codes.isNotEmpty()) {
+                _dtcCodes.value = codes
+                LogManager.log(tag, "Auto DTC: ${codes.joinToString(" ")}")
             }
         }
     }
@@ -205,6 +267,8 @@ class ConsultManager(private val context: Context) {
             var consecutiveFailures = 0
             var lastFailureLogMs = 0L
             var lastFrameLogMs = 0L
+            var lastFpsAtMs = System.currentTimeMillis()
+            var framesSinceFps = 0L
 
             while (isActive && _data.value.isConnected) {
                 val loopStart = System.currentTimeMillis()
@@ -212,10 +276,24 @@ class ConsultManager(private val context: Context) {
                     val snapshotStart = System.currentTimeMillis()
                     val snapshot = readLiveSnapshot()
                     val cycleMs = System.currentTimeMillis() - snapshotStart
+                    val now = System.currentTimeMillis()
+                    if (now - lastFpsAtMs >= 1000L) {
+                        val fps = framesSinceFps * 1000f / (now - lastFpsAtMs)
+                        _linkStats.value = _linkStats.value.copy(framesPerSec = fps)
+                        framesSinceFps = 0L
+                        lastFpsAtMs = now
+                    }
                     if (snapshot != null) {
                         consecutiveFailures = 0
+                        autoRetryCount = 0
+                        framesSinceFps++
                         _data.value = snapshot.copy(isConnected = true)
-                        val now = System.currentTimeMillis()
+                        _linkStats.value = _linkStats.value.copy(
+                            framesOk = _linkStats.value.framesOk + 1,
+                            lastFrameAtMs = now,
+                            reconnecting = false,
+                            lastError = ""
+                        )
                         if (now - lastFrameLogMs > 3000L) {
                             lastFrameLogMs = now
                             LogManager.log(
@@ -227,15 +305,24 @@ class ConsultManager(private val context: Context) {
                         }
                     } else {
                         consecutiveFailures++
-                        val now = System.currentTimeMillis()
+                        _linkStats.value = _linkStats.value.copy(
+                            framesFailed = _linkStats.value.framesFailed + 1,
+                            lastError = "No valid frame"
+                        )
                         if (now - lastFailureLogMs > 2000L) {
                             lastFailureLogMs = now
                             LogManager.log(tag, "No valid frame (attempt $consecutiveFailures), retrying")
                         }
                         if (consecutiveFailures >= 8) {
                             LogManager.log(tag, "ECU stopped responding, reinitializing")
-                            port?.let { initEcu(it) }
+                            val ok = port?.let { initEcu(it) } == true
                             consecutiveFailures = 0
+                            if (!ok) {
+                                _data.value = _data.value.copy(isConnected = false)
+                                disconnectPortOnly()
+                                scheduleAutoReconnect("ECU silent")
+                                break
+                            }
                         }
                     }
 
@@ -247,7 +334,9 @@ class ConsultManager(private val context: Context) {
                 } catch (e: Exception) {
                     LogManager.log(tag, "Polling error: ${e.message}")
                     _data.value = _data.value.copy(isConnected = false)
+                    _linkStats.value = _linkStats.value.copy(lastError = e.message ?: "Polling error")
                     disconnectPortOnly()
+                    scheduleAutoReconnect("Polling error: ${e.message}")
                     break
                 }
             }
@@ -371,7 +460,92 @@ class ConsultManager(private val context: Context) {
         val frame = readFrame(p, 600)
         stopStream(p)
         if (frame != null) LogManager.log(tag, "<- DTC CLEAR ${bytesToHex(frame.toBytes())}")
+        _dtcCodes.value = listOf("55")
         true
+    }
+
+    /** Опрашивает регистры группами по 4; при несовпадении числа значений пробует по одному. */
+    suspend fun scanRegisters(
+        range: IntRange = 0x00..0x3F,
+        onProgress: ((done: Int, total: Int) -> Unit)? = null
+    ): List<RegisterProbe> = portMutex.withLock {
+        val p = port ?: return@withLock emptyList()
+        val results = ArrayList<RegisterProbe>()
+        val regs = range.toList()
+        val total = regs.size
+        val chunkSize = 4
+
+        for (start in regs.indices step chunkSize) {
+            val chunk = regs.subList(start, minOf(start + chunkSize, total))
+            val cmd = ByteArray(chunk.size * 2 + 1)
+            var idx = 0
+            for (reg in chunk) {
+                cmd[idx++] = 0x5A.toByte()
+                cmd[idx++] = reg.toByte()
+            }
+            cmd[idx] = 0xF0.toByte()
+
+            stopStream(p)
+            p.write(cmd, 500)
+            val frame = readFrame(p, 700)
+            stopStream(p)
+
+            if (frame != null && frame.count == chunk.size && hasEcho(frame.prefix, chunk)) {
+                chunk.forEachIndexed { i, reg ->
+                    results.add(RegisterProbe(reg, frame.payload[i].toInt() and 0xFF, registerLabel(reg)))
+                }
+                LogManager.log(tag, "SCAN ${bytesToHex(cmd)} -> ${bytesToHex(frame.toBytes())}")
+            } else {
+                for (reg in chunk) {
+                    val single = byteArrayOf(0x5A.toByte(), reg.toByte(), 0xF0.toByte())
+                    stopStream(p)
+                    p.write(single, 400)
+                    val sf = readFrame(p, 600)
+                    stopStream(p)
+                    val supported = sf != null && sf.count == 1 && hasEcho(sf.prefix, listOf(reg))
+                    val value = if (supported) sf!!.payload[0].toInt() and 0xFF else null
+                    results.add(RegisterProbe(reg, value, registerLabel(reg)))
+                    if (supported) LogManager.log(tag, "SCAN ${bytesToHex(single)} -> ${bytesToHex(sf!!.toBytes())}")
+                }
+            }
+            onProgress?.invoke(minOf(start + chunk.size, total), total)
+            yield()
+        }
+
+        val supported = results.filter { it.value != null }.joinToString(", ") { "%02X".format(it.reg) }
+        LogManager.log(tag, "SCAN ${"%02X".format(range.first)}..${"%02X".format(range.last)}: supported [$supported]")
+        results
+    }
+
+    private fun hasEcho(prefix: ByteArray, regs: List<Int>): Boolean {
+        if (prefix.size < 2) return false
+        return regs.all { reg ->
+            var found = false
+            for (i in 0 until prefix.size - 1) {
+                if ((prefix[i].toInt() and 0xFF) == 0xA5 && (prefix[i + 1].toInt() and 0xFF) == reg) {
+                    found = true
+                    break
+                }
+            }
+            found
+        }
+    }
+
+    private fun registerLabel(reg: Int): String = when (reg) {
+        0x00, 0x01 -> "RPM (слово ×12.5)"
+        0x04, 0x05 -> "MAF (слово ×5 мВ)"
+        0x06 -> "Детонация"
+        0x08 -> "ОЖ (байт −50 °C)"
+        0x09 -> "A/F коррекция"
+        0x0B -> "Скорость (×2 км/ч)"
+        0x0C -> "АКБ (×80 мВ)"
+        0x0D -> "TPS (×20 мВ)"
+        0x10 -> "Воздух/ Convergent"
+        0x14, 0x15 -> "Инжектор LH (мс = слово/100)"
+        0x18, 0x19 -> "Угол опережения"
+        0x22, 0x23 -> "Инжектор RH (мс = слово/100)"
+        0x26 -> "Датчик кислорода"
+        else -> ""
     }
 
     /** Send 30 and drain until CF/FE ack or silence. Call before every command. */
@@ -456,21 +630,25 @@ class ConsultManager(private val context: Context) {
 
     fun disconnect() {
         LogManager.log(tag, "Disconnect requested")
+        manualDisconnect = true
+        autoRetryCount = 0
         pollJob?.cancel()
         connectJob?.cancel()
         isConnecting = false
         requestedRegCount = extendedRegisters.size
         extendedFailures = 0
         _data.value = RealData(isConnected = false)
+        _linkStats.value = _linkStats.value.copy(reconnecting = false, framesPerSec = 0f)
+        _dtcCodes.value = emptyList()
         disconnectPortOnly()
     }
 
     fun close() {
         disconnect()
         try {
-            if (permissionReceiverRegistered) {
-                appContext.unregisterReceiver(permissionReceiver)
-                permissionReceiverRegistered = false
+            if (usbReceiverRegistered) {
+                appContext.unregisterReceiver(usbReceiver)
+                usbReceiverRegistered = false
             }
         } catch (_: Exception) {
         }
@@ -478,15 +656,17 @@ class ConsultManager(private val context: Context) {
     }
 
     private fun ensureReceiverRegistered() {
-        if (permissionReceiverRegistered) return
-        val filter = IntentFilter(actionUsbPermission)
+        if (usbReceiverRegistered) return
+        val filter = IntentFilter(actionUsbPermission).apply {
+            addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            appContext.registerReceiver(permissionReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            appContext.registerReceiver(usbReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
         } else {
             @Suppress("DEPRECATION")
-            appContext.registerReceiver(permissionReceiver, filter)
+            appContext.registerReceiver(usbReceiver, filter)
         }
-        permissionReceiverRegistered = true
+        usbReceiverRegistered = true
     }
 
     private fun bytesToHex(bytes: ByteArray): String {
