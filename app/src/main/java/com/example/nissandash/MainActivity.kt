@@ -691,14 +691,16 @@ fun DashboardScreen() {
                             ((state.coolant - 40f) / 80f).coerceIn(0f, 1f),
                             vfdColor,
                             Modifier.height(tachHeight + 30.dp),
-                            if (isOverheating) VfdRed else Color.LightGray
+                            if (isOverheating) VfdRed else Color.LightGray,
+                            "${state.coolant.toInt()}°C"
                         )
                         VerticalGauge(
                             "BATT",
                             ((state.batt - 10f) / 6f).coerceIn(0f, 1f),
                             vfdColor,
                             Modifier.height(tachHeight + 30.dp),
-                            if (isOvercharging || isLowBattery) VfdRed else Color.LightGray
+                            if (isOvercharging || isLowBattery) VfdRed else Color.LightGray,
+                            String.format(Locale.US, "%.1f В", state.batt)
                         )
                     }
                 }
@@ -1278,7 +1280,14 @@ fun VerticalGauge(
             }
         }
         if (footer != null) {
-            Text(footer, color = color, fontSize = 9.sp, modifier = Modifier.padding(top = 2.dp))
+            Text(
+                footer,
+                color = color,
+                fontSize = 8.sp,
+                maxLines = 1,
+                softWrap = false,
+                modifier = Modifier.padding(top = 2.dp)
+            )
         }
     }
 }
