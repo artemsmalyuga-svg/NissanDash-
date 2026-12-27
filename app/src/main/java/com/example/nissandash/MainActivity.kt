@@ -5,9 +5,14 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.res.Configuration
 import android.graphics.Color as AndroidColor
 import android.graphics.drawable.ColorDrawable
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
@@ -21,6 +26,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -53,6 +59,7 @@ import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.ceil
+import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.random.Random
 
@@ -129,7 +136,20 @@ data class DashState(
     val trip: Float = 0f,
     val time: String = "12:00",
     val avgCons: String = "--.-",
+    val instantCons: String = "--.-",
+    val fuelFlowLph: Float = 0f,
     val range: Int = 0
+)
+
+data class TripRecord(val time: String, val distKm: Float, val fuelL: Float, val minutes: Int) {
+    val avgL100: Float get() = if (distKm >= 0.1f) fuelL / distKm * 100f else 0f
+}
+
+data class ScanUiState(
+    val done: Int = 0,
+    val total: Int = 0,
+    val probes: List<RegisterProbe> = emptyList(),
+    val running: Boolean = true
 )
 
 @Composable
@@ -148,6 +168,8 @@ fun DashboardScreen() {
     }
 
     val realData by consultManager.data.collectAsState()
+    val linkStats by consultManager.linkStats.collectAsState()
+    val autoDtc by consultManager.dtcCodes.collectAsState()
     var useGpsSpeed by remember { mutableStateOf(prefs.getBoolean("gpsSpeed", true)) }
     val requestLocationPermission = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -167,6 +189,35 @@ fun DashboardScreen() {
     val activeDtcCodes = remember { mutableStateListOf<String>() }
     var isReadingDtc by remember { mutableStateOf(false) }
     var showDiagnostics by remember { mutableStateOf(false) }
+    var showTrips by remember { mutableStateOf(false) }
+    var tripHistory by remember { mutableStateOf(loadTripHistory(prefs)) }
+    var scanState by remember { mutableStateOf<ScanUiState?>(null) }
+    var refuelToken by remember { mutableIntStateOf(0) }
+    var ambientLux by remember { mutableFloatStateOf(10000f) }
+
+    // Датчик освещённости для авто-ночного режима (если есть на устройстве)
+    DisposableEffect(context) {
+        val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
+        val light = sensorManager.getDefaultSensor(Sensor.TYPE_LIGHT)
+        var listener: SensorEventListener? = null
+        if (light != null) {
+            listener = object : SensorEventListener {
+                override fun onSensorChanged(event: SensorEvent) {
+                    ambientLux = event.values[0]
+                }
+                override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+            }
+            sensorManager.registerListener(listener, light, SensorManager.SENSOR_DELAY_NORMAL)
+        }
+        onDispose { listener?.let { sensorManager.unregisterListener(it) } }
+    }
+
+    LaunchedEffect(autoDtc) {
+        if (autoDtc.isNotEmpty()) {
+            activeDtcCodes.clear()
+            activeDtcCodes.addAll(autoDtc)
+        }
+    }
 
     // Демо-режим (выключается при подключении USB)
     var isDemoMode by remember { mutableStateOf(false) }
@@ -207,6 +258,29 @@ fun DashboardScreen() {
     val dateFormat = remember { SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()) }
     var lastDateStr by remember { mutableStateOf(dateFormat.format(Date()).substring(0, 10)) }
 
+    fun recordTrip(distKm: Float, fuelL: Float, seconds: Float) {
+        if (distKm < 0.2f) return
+        val rec = TripRecord(
+            time = dateFormat.format(Date()),
+            distKm = distKm,
+            fuelL = fuelL,
+            minutes = (seconds / 60f).roundToInt()
+        )
+        val updated = (tripHistory + rec).takeLast(20)
+        tripHistory = updated
+        saveTripHistory(prefs, updated)
+        LogManager.log("Trip", "Saved ${"%.1f".format(rec.distKm)} km, ${"%.2f".format(rec.fuelL)} l, ${rec.minutes} min")
+    }
+
+    val doRefuel = {
+        val tank = settings.tankCapacity
+        currentFuel = tank
+        prefs.edit().putFloat("currentFuel", tank).apply()
+        prefsRevision++
+        refuelToken++
+        LogManager.log("Fuel", "Refuel: filled to $tank l, trip session reset")
+    }
+
     val latestRealData by rememberUpdatedState(realData)
     val latestSettings by rememberUpdatedState(settings)
     val latestFuel by rememberUpdatedState(currentFuel)
@@ -216,11 +290,12 @@ fun DashboardScreen() {
     val latestDemoMode by rememberUpdatedState(isDemoMode)
     val latestUseGpsSpeed by rememberUpdatedState(useGpsSpeed)
     val latestPrefsRevision by rememberUpdatedState(prefsRevision)
+    val latestRefuelToken by rememberUpdatedState(refuelToken)
 
     val isNightMode = when (nightModeSetting) {
         "day" -> false
         "night" -> true
-        else -> isNightTime()
+        else -> isNightTime() || ambientLux < 20f
     }
 
     val vfdColor = if (isNightMode) Color(0xFF7A8B99) else VfdMain
@@ -267,6 +342,9 @@ fun DashboardScreen() {
         var prevSpeed = 0f
         var smoothAccel = 0f
         var fallbackWarned = false
+        var driveSecondsF = 0f
+        var lastRefuelToken = 0
+        var instantText = "--.-"
 
         while (true) {
             val frameNs = withFrameNanos { it }
@@ -283,10 +361,28 @@ fun DashboardScreen() {
             val currentDate = nowStr.substring(0, 10)
             val currentTime = nowStr.substring(11, 16)
 
-            // Сброс TRIP в новый день
+            // Сброс TRIP в новый день с сохранением поездки в журнал
             if (currentDate != lastDateStr) {
+                recordTrip(sessionDist, sessionFuel, driveSecondsF)
                 trip = 0f
+                sessionDist = 0f
+                sessionFuel = 0f
+                driveSecondsF = 0f
                 lastDateStr = currentDate
+            }
+
+            // Заправка: фиксируем поездку и начинаем новую
+            if (latestRefuelToken != lastRefuelToken) {
+                lastRefuelToken = latestRefuelToken
+                recordTrip(sessionDist, sessionFuel, driveSecondsF)
+                sessionDist = 0f
+                sessionFuel = 0f
+                driveSecondsF = 0f
+                trip = 0f
+                avgText = "--.-"
+                instantText = "--.-"
+                rangeVal = 0
+                sourceTag = ""
             }
 
             // Синхронизация только при ручном изменении настроек, чтобы не терять накопленный пробег
@@ -306,9 +402,12 @@ fun DashboardScreen() {
                 else -> "idle"
             }
             if (newSource != sourceTag) {
+                recordTrip(sessionDist, sessionFuel, driveSecondsF)
                 sessionDist = 0f
                 sessionFuel = 0f
+                driveSecondsF = 0f
                 avgText = "--.-"
+                instantText = "--.-"
                 rangeVal = 0
                 sourceTag = newSource
             }
@@ -325,6 +424,7 @@ fun DashboardScreen() {
                 sessionDist += distFrame
                 odo += distFrame
                 trip += distFrame
+                if (rd.rpm > 300f) driveSecondsF += dt
 
                 val flowLph = if (rd.injPulseMs > 0f) {
                     fuelFlowLph(rd.rpm, rd.injPulseMs, s.cylinders, s.injectorCcMin)
@@ -341,6 +441,9 @@ fun DashboardScreen() {
                 val (avg, range) = avgAndRange(sessionDist, sessionFuel, fuel)
                 avgText = avg
                 rangeVal = range
+                instantText = if (displaySpeed >= 5f && flowLph > 0f) {
+                    String.format(Locale.US, "%.1f", (flowLph / displaySpeed * 100f).coerceIn(0f, 99.9f))
+                } else "--.-"
 
                 if (gpsSpeed != null && saveCounter % 600 == 0) {
                     LogManager.log(
@@ -358,6 +461,8 @@ fun DashboardScreen() {
                     time = currentTime,
                     trip = trip,
                     avgCons = avgText,
+                    instantCons = instantText,
+                    fuelFlowLph = flowLph,
                     range = rangeVal
                 )
             } else if (demo) {
@@ -408,14 +513,19 @@ fun DashboardScreen() {
                 sessionDist += distFrame
                 odo += distFrame
                 trip += distFrame
+                if (cRpm > 300f) driveSecondsF += dt
 
                 val demoInjMs = 1.2f + (cRpm / 8000f) * 6.5f
-                val fuelUsed = fuelFlowLph(cRpm, demoInjMs, s.cylinders, s.injectorCcMin) * (dt / 3600f)
+                val demoFlow = fuelFlowLph(cRpm, demoInjMs, s.cylinders, s.injectorCcMin)
+                val fuelUsed = demoFlow * (dt / 3600f)
                 sessionFuel += fuelUsed
                 fuel = (fuel - fuelUsed).coerceAtLeast(0f)
                 val (avg, range) = avgAndRange(sessionDist, sessionFuel, fuel)
                 avgText = avg
                 rangeVal = range
+                instantText = if (cSpeed >= 5f && demoFlow > 0f) {
+                    String.format(Locale.US, "%.1f", (demoFlow / cSpeed * 100f).coerceIn(0f, 99.9f))
+                } else "--.-"
 
                 val gear = calculateGear(cSpeed, cRpm, s)
 
@@ -428,10 +538,20 @@ fun DashboardScreen() {
                     trip = trip,
                     time = currentTime,
                     avgCons = avgText,
+                    instantCons = instantText,
+                    fuelFlowLph = demoFlow,
                     range = rangeVal
                 )
             } else {
-                state = latestState.copy(time = currentTime, trip = trip, avgCons = avgText, range = rangeVal)
+                instantText = "--.-"
+                state = latestState.copy(
+                    time = currentTime,
+                    trip = trip,
+                    avgCons = avgText,
+                    instantCons = "--.-",
+                    fuelFlowLph = 0f,
+                    range = rangeVal
+                )
             }
 
             // Сохраняем ODO/топливо чаще (~2 раза в секунду), чтобы не терять короткие поездки
@@ -458,6 +578,13 @@ fun DashboardScreen() {
     val isOverheating = state.coolant > 105f
     val isOvercharging = state.batt > 15.0f
     val isLowBattery = state.batt in 0.1f..11.5f
+    val alerts = buildList {
+        if (hasErrors) add(VfdRed to "CHECK ERR")
+        if (isOverheating) add(VfdRed to "ПЕРЕГРЕВ ${state.coolant.toInt()}°C")
+        if (isLowBattery) add(VfdRed to "АКБ ${String.format(Locale.US, "%.1f", state.batt)} В")
+        if (isOvercharging) add(VfdAmber to "ЗАРЯД ${String.format(Locale.US, "%.1f", state.batt)} В")
+        if (isLowFuel) add(VfdAmber to "ТОПЛИВО ${String.format(Locale.US, "%.1f", currentFuel)} л")
+    }
 
     Box(
         modifier = Modifier
@@ -551,12 +678,21 @@ fun DashboardScreen() {
                     }
 
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        val usbColor = when {
+                            linkStats.reconnecting -> VfdAmber
+                            realData.isConnected -> VfdGreen
+                            else -> Color.Gray
+                        }
                         Text(
-                            text = if (realData.isConnected) "USB OK" else "USB",
-                            color = if (realData.isConnected) VfdGreen else Color.Gray,
+                            text = when {
+                                linkStats.reconnecting -> "USB…"
+                                realData.isConnected -> "USB OK"
+                                else -> "USB"
+                            },
+                            color = usbColor,
                             fontSize = 10.sp,
                             modifier = Modifier
-                                .border(1.dp, if (realData.isConnected) VfdGreen else BorderColor, BoxShape)
+                                .border(1.dp, if (realData.isConnected || linkStats.reconnecting) usbColor else BorderColor, BoxShape)
                                 .clickable {
                                     if (!realData.isConnected) {
                                         consultManager.connect { success ->
@@ -596,6 +732,53 @@ fun DashboardScreen() {
                                 .border(1.dp, BorderColor, BoxShape)
                                 .clickable { showSettings = true }
                                 .padding(horizontal = 6.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+
+                // Статус связи, мгновенный расход, заправка и предупреждения
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (realData.isConnected) {
+                        Text(
+                            String.format(Locale.US, "%.1f/с", linkStats.framesPerSec) +
+                                if (linkStats.framesFailed > 0) " · E${linkStats.framesFailed}" else "",
+                            color = if (linkStats.framesFailed > 0) VfdAmber else Color.Gray,
+                            fontSize = 9.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                    if (realData.isConnected || isDemoMode) {
+                        Text(
+                            String.format(Locale.US, "%.1f л/ч", state.fuelFlowLph),
+                            color = vfdColor,
+                            fontSize = 9.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
+                        Text(
+                            "ЗАПР",
+                            color = VfdAmber,
+                            fontSize = 9.sp,
+                            modifier = Modifier
+                                .border(1.dp, VfdAmber, BoxShape)
+                                .clickable { doRefuel() }
+                                .padding(horizontal = 5.dp, vertical = 2.dp)
+                        )
+                    }
+                    alerts.forEach { (color, label) ->
+                        Text(
+                            label,
+                            color = color,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier
+                                .border(1.dp, color, BoxShape)
+                                .padding(horizontal = 5.dp, vertical = 2.dp)
                         )
                     }
                 }
@@ -711,11 +894,12 @@ fun DashboardScreen() {
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    InfoCell("INST", state.instantCons, Modifier.weight(1f), textStyle)
                     InfoCell("AVG", state.avgCons, Modifier.weight(1f), textStyle)
                     InfoCell("RANGE", "${state.range}", Modifier.weight(1f), textStyle)
                     InfoCell("TRIP", String.format(Locale.US, "%.1f", state.trip), Modifier.weight(1f), textStyle)
                     InfoCell("ODO", String.format(Locale.US, "%.1f", currentOdo), Modifier.weight(1.3f), textStyle)
-                    InfoCell("TIME", state.time, Modifier.weight(1f), textStyle)
+                    InfoCell("TIME", state.time, Modifier.weight(0.9f), textStyle)
                 }
 
                 // Кнопки демо
@@ -849,9 +1033,11 @@ fun DashboardScreen() {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(max = 620.dp)
                     .background(Color(0xFF111111), RoundedCornerShape(8.dp))
                     .border(2.dp, VfdMain, RoundedCornerShape(8.dp))
-                    .padding(16.dp),
+                    .padding(16.dp)
+                    .verticalScroll(rememberScrollState()),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Text(
@@ -954,6 +1140,81 @@ fun DashboardScreen() {
                 }
 
                 Spacer(modifier = Modifier.height(8.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        "Сканер регистров",
+                        color = Color.Black,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier
+                            .weight(1f)
+                            .background(VfdGreen, RoundedCornerShape(4.dp))
+                            .clickable {
+                                if (!realData.isConnected) {
+                                    scanState = ScanUiState(0, 64, emptyList(), false)
+                                    return@clickable
+                                }
+                                coroutineScope.launch {
+                                    scanState = ScanUiState(0, 64, emptyList(), true)
+                                    val probes = consultManager.scanRegisters(0x00..0x3F) { done, total ->
+                                        scanState = ScanUiState(done, total, emptyList(), true)
+                                    }
+                                    scanState = ScanUiState(64, 64, probes, false)
+                                }
+                            }
+                            .padding(vertical = 10.dp),
+                        textAlign = TextAlign.Center
+                    )
+                    Text(
+                        "Поездки (${tripHistory.size})",
+                        color = Color.Black,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier
+                            .weight(1f)
+                            .background(VfdAmber, RoundedCornerShape(4.dp))
+                            .clickable { showTrips = true }
+                            .padding(vertical = 10.dp),
+                        textAlign = TextAlign.Center
+                    )
+                }
+
+                val scan = scanState
+                if (scan != null) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        if (scan.running) "Сканирую 00..3F: ${scan.done}/${scan.total}"
+                        else "Отозвались ${scan.probes.count { it.value != null }} из ${scan.total} регистров",
+                        color = VfdGreen,
+                        fontSize = 11.sp,
+                        modifier = Modifier.padding(bottom = 4.dp)
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(180.dp)
+                            .background(Color.Black, RoundedCornerShape(4.dp))
+                            .border(1.dp, BorderColor, RoundedCornerShape(4.dp))
+                            .padding(6.dp)
+                            .verticalScroll(rememberScrollState())
+                    ) {
+                        Column {
+                            scan.probes.filter { it.value != null }.forEach { p ->
+                                Text(
+                                    "%02X = %02X%s".format(p.reg, p.value!!, if (p.label.isBlank()) "" else "  ${p.label}"),
+                                    color = Color.LightGray,
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                            }
+                            if (!scan.running && scan.probes.none { it.value != null }) {
+                                Text("Нет ответа от регистров", color = Color.Gray, fontSize = 11.sp)
+                            }
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
                 Text(
                     "Закрыть",
                     color = Color.Gray,
@@ -965,6 +1226,113 @@ fun DashboardScreen() {
                         .padding(vertical = 10.dp),
                     textAlign = TextAlign.Center
                 )
+            }
+        }
+    }
+
+    // ===== Окно журнала поездок =====
+    if (showTrips) {
+        Dialog(onDismissRequest = { showTrips = false }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 620.dp)
+                    .background(Color(0xFF111111), RoundedCornerShape(8.dp))
+                    .border(2.dp, VfdAmber, RoundedCornerShape(8.dp))
+                    .padding(16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text("Журнал поездок", color = VfdAmber, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                val totalKm = tripHistory.sumOf { it.distKm.toDouble() }.toFloat()
+                val totalL = tripHistory.sumOf { it.fuelL.toDouble() }.toFloat()
+                val totalAvg = if (totalKm > 0.1f) totalL / totalKm * 100f else 0f
+                Text(
+                    String.format(
+                        Locale.US,
+                        "Всего: %.1f км · %.2f л · средн. %.1f л/100км",
+                        totalKm, totalL, totalAvg
+                    ),
+                    color = Color.LightGray,
+                    fontSize = 11.sp,
+                    modifier = Modifier.padding(vertical = 8.dp)
+                )
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(280.dp)
+                        .background(Color.Black, RoundedCornerShape(4.dp))
+                        .border(1.dp, BorderColor, RoundedCornerShape(4.dp))
+                        .padding(8.dp)
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    if (tripHistory.isEmpty()) {
+                        Text("Пока нет сохранённых поездок", color = Color.Gray, fontSize = 12.sp)
+                    } else {
+                        Column {
+                            tripHistory.asReversed().forEach { r ->
+                                Text(
+                                    String.format(
+                                        Locale.US,
+                                        "%s  %.1f км  %.2f л  %.1f л/100  %d мин",
+                                        r.time, r.distKm, r.fuelL, r.avgL100, r.minutes
+                                    ),
+                                    color = Color.LightGray,
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    modifier = Modifier.padding(bottom = 4.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        "CSV",
+                        color = Color.Black,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier
+                            .weight(1f)
+                            .background(VfdGreen, RoundedCornerShape(4.dp))
+                            .clickable {
+                                val share = Intent(Intent.ACTION_SEND).apply {
+                                    type = "text/csv"
+                                    putExtra(Intent.EXTRA_TEXT, tripsToCsv(tripHistory))
+                                }
+                                context.startActivity(Intent.createChooser(share, "Экспорт поездок"))
+                            }
+                            .padding(vertical = 10.dp),
+                        textAlign = TextAlign.Center
+                    )
+                    Text(
+                        "Очистить",
+                        color = Color.Gray,
+                        fontSize = 11.sp,
+                        modifier = Modifier
+                            .weight(1f)
+                            .border(1.dp, BorderColor, RoundedCornerShape(4.dp))
+                            .clickable {
+                                tripHistory = emptyList()
+                                saveTripHistory(prefs, emptyList())
+                            }
+                            .padding(vertical = 10.dp),
+                        textAlign = TextAlign.Center
+                    )
+                    Text(
+                        "Закрыть",
+                        color = Color.Gray,
+                        fontSize = 11.sp,
+                        modifier = Modifier
+                            .weight(1f)
+                            .border(1.dp, BorderColor, RoundedCornerShape(4.dp))
+                            .clickable { showTrips = false }
+                            .padding(vertical = 10.dp),
+                        textAlign = TextAlign.Center
+                    )
+                }
             }
         }
     }
@@ -1107,6 +1475,33 @@ fun estimatedFlowLph(
         (lPer100 / 100f) * speedKmh * warm
     }
     return (flow * fuelFactor.coerceIn(0.4f, 2.5f)).coerceAtLeast(0f)
+}
+
+/** Журнал поездок хранится в SharedPreferences одной строкой: время|км|л|мин;... */
+fun loadTripHistory(prefs: SharedPreferences): List<TripRecord> {
+    val raw = prefs.getString("tripHistory", "") ?: ""
+    if (raw.isBlank()) return emptyList()
+    return raw.split(";").mapNotNull { line ->
+        val parts = line.split("|")
+        if (parts.size != 4) return@mapNotNull null
+        val dist = parts[1].toFloatOrNull() ?: return@mapNotNull null
+        val fuel = parts[2].toFloatOrNull() ?: return@mapNotNull null
+        val min = parts[3].toIntOrNull() ?: return@mapNotNull null
+        TripRecord(parts[0], dist, fuel, min)
+    }.takeLast(20)
+}
+
+fun saveTripHistory(prefs: SharedPreferences, records: List<TripRecord>) {
+    val raw = records.joinToString(";") { "${it.time}|${it.distKm}|${it.fuelL}|${it.minutes}" }
+    prefs.edit().putString("tripHistory", raw).apply()
+}
+
+fun tripsToCsv(records: List<TripRecord>): String {
+    val sb = StringBuilder("time,dist_km,fuel_l,avg_l_100km,minutes\n")
+    records.forEach {
+        sb.append(String.format(Locale.US, "%s,%.2f,%.3f,%.2f,%d\n", it.time, it.distKm, it.fuelL, it.avgL100, it.minutes))
+    }
+    return sb.toString()
 }
 
 /** Средний расход за поездку (л/100 км) и запас хода (км). */
