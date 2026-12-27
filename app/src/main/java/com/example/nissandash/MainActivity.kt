@@ -736,7 +736,7 @@ fun DashboardScreen() {
                     }
                 }
 
-                // Статус связи, мгновенный расход, заправка и предупреждения
+                // Заправка, статус связи, мгновенный расход и предупреждения
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -744,15 +744,16 @@ fun DashboardScreen() {
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    if (realData.isConnected) {
-                        Text(
-                            String.format(Locale.US, "%.1f/с", linkStats.framesPerSec) +
-                                if (linkStats.framesFailed > 0) " · E${linkStats.framesFailed}" else "",
-                            color = if (linkStats.framesFailed > 0) VfdAmber else Color.Gray,
-                            fontSize = 9.sp,
-                            fontFamily = FontFamily.Monospace
-                        )
-                    }
+                    Text(
+                        "ЗАПРАВКА",
+                        color = VfdAmber,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier
+                            .border(1.dp, VfdAmber, BoxShape)
+                            .clickable { doRefuel() }
+                            .padding(horizontal = 6.dp, vertical = 3.dp)
+                    )
                     if (realData.isConnected || isDemoMode) {
                         Text(
                             String.format(Locale.US, "%.1f л/ч", state.fuelFlowLph),
@@ -760,14 +761,14 @@ fun DashboardScreen() {
                             fontSize = 9.sp,
                             fontFamily = FontFamily.Monospace
                         )
+                    }
+                    if (realData.isConnected) {
                         Text(
-                            "ЗАПР",
-                            color = VfdAmber,
+                            String.format(Locale.US, "%.1f/с", linkStats.framesPerSec) +
+                                if (linkStats.framesFailed > 0) " · E${linkStats.framesFailed}" else "",
+                            color = if (linkStats.framesFailed > 0) VfdAmber else Color.Gray,
                             fontSize = 9.sp,
-                            modifier = Modifier
-                                .border(1.dp, VfdAmber, BoxShape)
-                                .clickable { doRefuel() }
-                                .padding(horizontal = 5.dp, vertical = 2.dp)
+                            fontFamily = FontFamily.Monospace
                         )
                     }
                     alerts.forEach { (color, label) ->
@@ -1378,6 +1379,19 @@ fun DashboardScreen() {
                         prefs.edit().putFloat("currentFuel", v).apply()
                         prefsRevision++
                     }
+                    Text(
+                        "Заправился (полный бак = ${String.format(Locale.US, "%.0f", settings.tankCapacity)} л)",
+                        color = Color.Black,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(VfdAmber, RoundedCornerShape(4.dp))
+                            .clickable { doRefuel() }
+                            .padding(vertical = 10.dp),
+                        textAlign = TextAlign.Center
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
                     SettingsField("Коэф. расхода (оценка)", settings.fuelFactor) { newVal ->
                         val v = newVal.coerceIn(0.4f, 2.5f)
                         settings = settings.copy(fuelFactor = v)
