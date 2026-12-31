@@ -47,6 +47,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
@@ -1713,16 +1714,25 @@ fun SettingsSection(title: String, content: @Composable () -> Unit) {
 
 @Composable
 fun SettingsField(label: String, value: Float, onValueChange: (Float) -> Unit) {
+    var text by remember { mutableStateOf(value.toString()) }
+    var focused by remember { mutableStateOf(false) }
+
+    LaunchedEffect(value, focused) {
+        if (!focused) text = value.toString()
+    }
+
     OutlinedTextField(
-        value = value.toString(),
+        value = text,
         onValueChange = { newText ->
-            val normalized = newText.replace(',', '.')
+            text = newText
+            val normalized = newText.replace(',', '.').trim()
             normalized.toFloatOrNull()?.let { onValueChange(it) }
         },
         label = { Text(label, color = Color.Gray, fontSize = 12.sp) },
         modifier = Modifier
             .fillMaxWidth()
-            .padding(bottom = 4.dp),
+            .padding(bottom = 4.dp)
+            .onFocusChanged { focused = it.isFocused },
         singleLine = true,
         colors = TextFieldDefaults.colors(
             focusedTextColor = VfdMain,
