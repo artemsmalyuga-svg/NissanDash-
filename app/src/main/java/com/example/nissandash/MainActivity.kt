@@ -367,7 +367,7 @@ fun DashboardScreen() {
                 lastFrameNs = frameNs
                 continue
             }
-            val dt = ((frameNs - lastFrameNs).coerceAtMost(50_000_000L)) / 1_000_000_000f
+            val dt = ((frameNs - lastFrameNs).coerceAtMost(500_000_000L)) / 1_000_000_000f
             lastFrameNs = frameNs
             phase += dt
             saveCounter++
@@ -480,6 +480,7 @@ fun DashboardScreen() {
                     fuelFlowLph = flowLph,
                     range = rangeVal
                 )
+                currentOdo = odo
             } else if (demo) {
                 val targetRpm = when (latestMode) {
                     "idle" -> 850f + sin(phase * 2) * 30f
@@ -557,6 +558,7 @@ fun DashboardScreen() {
                     fuelFlowLph = demoFlow,
                     range = rangeVal
                 )
+                currentOdo = odo
             } else {
                 instantText = "--.-"
                 state = latestState.copy(
@@ -913,8 +915,8 @@ fun DashboardScreen() {
                     InfoCell("INST", state.instantCons, Modifier.weight(1f), textStyle)
                     InfoCell("AVG", state.avgCons, Modifier.weight(1f), textStyle)
                     InfoCell("RANGE", "${state.range}", Modifier.weight(1f), textStyle)
-                    InfoCell("TRIP", String.format(Locale.US, "%.1f", state.trip), Modifier.weight(1f), textStyle)
-                    InfoCell("ODO", String.format(Locale.US, "%.1f", currentOdo), Modifier.weight(1.3f), textStyle)
+                    InfoCell("TRIP", String.format(Locale.US, "%.2f", state.trip), Modifier.weight(1.2f), textStyle)
+                    InfoCell("ODO", String.format(Locale.US, "%.2f", currentOdo), Modifier.weight(1.6f), textStyle)
                     InfoCell("TIME", state.time, Modifier.weight(0.9f), textStyle)
                 }
 
