@@ -14,6 +14,7 @@ import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -56,6 +57,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -250,7 +252,8 @@ fun DashboardScreen() {
 
     // === Сохраняемые значения ===
     var currentFuel by remember { mutableStateOf(prefs.getFloat("currentFuel", 20f)) }
-    var currentOdo by remember { mutableStateOf(prefs.getFloat("savedOdo", 123190f)) }
+    // Double обязателен: на ODO ~350 000 шаг Float = 0.03125 км и прибавка за кадр теряется
+    var currentOdo by remember { mutableStateOf(loadSavedOdo(prefs)) }
 
     var state by remember { mutableStateOf(DashState()) }
     var mode by remember { mutableStateOf("idle") } // idle / rev / drive
@@ -342,15 +345,15 @@ fun DashboardScreen() {
     // Главный цикл обновления UI/демо (60 fps для плавной анимации стрелок/значений)
     LaunchedEffect(Unit) {
         var phase = 0f
-        var sessionDist = 0f
-        var sessionFuel = 0f
+        var sessionDist = 0.0
+        var sessionFuel = 0.0
         var sourceTag = ""
         var saveCounter = 0
-        var demoTemp = 40f
+        var demoTemp = 40.0f
         var demoBatt = 12.0f
-        var fuel = latestFuel
+        var fuel = latestFuel.toDouble()
         var odo = latestOdo
-        var trip = latestState.trip
+        var trip = latestState.trip.toDouble()
         var avgText = latestState.avgCons
         var rangeVal = latestState.range
         var lastFrameNs = 0L
@@ -362,14 +365,17 @@ fun DashboardScreen() {
         var lastRefuelToken = 0
         var instantText = "--.-"
 
-        while (true) {
-            val frameNs = withFrameNanos { it }
+        // Не привязываемся к withFrameNanos: в фоне (когда открыт навигатор/чат) кадры UI не идут,
+        // а пробег и расход топлива должны продолжать считаться по реальному времени.
+        while (isActive) {
+            val nowNs = SystemClock.elapsedRealtimeNanos()
             if (lastFrameNs == 0L) {
-                lastFrameNs = frameNs
+                lastFrameNs = nowNs
+                delay(16L)
                 continue
             }
-            val dt = ((frameNs - lastFrameNs).coerceAtMost(500_000_000L)) / 1_000_000_000f
-            lastFrameNs = frameNs
+            val dt = ((nowNs - lastFrameNs).coerceAtMost(2_000_000_000L)) / 1_000_000_000f
+            lastFrameNs = nowNs
             phase += dt
             saveCounter++
 
@@ -379,10 +385,10 @@ fun DashboardScreen() {
 
             // Сброс TRIP в новый день с сохранением поездки в журнал
             if (currentDate != lastDateStr) {
-                recordTrip(sessionDist, sessionFuel, driveSecondsF)
-                trip = 0f
-                sessionDist = 0f
-                sessionFuel = 0f
+                recordTrip(sessionDist.toFloat(), sessionFuel.toFloat(), driveSecondsF)
+                trip = 0.0
+                sessionDist = 0.0
+                sessionFuel = 0.0
                 driveSecondsF = 0f
                 lastDateStr = currentDate
             }
@@ -390,11 +396,11 @@ fun DashboardScreen() {
             // Заправка: фиксируем поездку и начинаем новую
             if (latestRefuelToken != lastRefuelToken) {
                 lastRefuelToken = latestRefuelToken
-                recordTrip(sessionDist, sessionFuel, driveSecondsF)
-                sessionDist = 0f
-                sessionFuel = 0f
+                recordTrip(sessionDist.toFloat(), sessionFuel.toFloat(), driveSecondsF)
+                sessionDist = 0.0
+                sessionFuel = 0.0
                 driveSecondsF = 0f
-                trip = 0f
+                trip = 0.0
                 avgText = "--.-"
                 instantText = "--.-"
                 rangeVal = 0
@@ -404,7 +410,7 @@ fun DashboardScreen() {
             // Синхронизация только при ручном изменении настроек, чтобы не терять накопленный пробег
             if (latestPrefsRevision != lastPrefsRevision) {
                 lastPrefsRevision = latestPrefsRevision
-                fuel = latestFuel
+                fuel = latestFuel.toDouble()
                 odo = latestOdo
             }
 
@@ -418,9 +424,9 @@ fun DashboardScreen() {
                 else -> "idle"
             }
             if (newSource != sourceTag) {
-                recordTrip(sessionDist, sessionFuel, driveSecondsF)
-                sessionDist = 0f
-                sessionFuel = 0f
+                recordTrip(sessionDist.toFloat(), sessionFuel.toFloat(), driveSecondsF)
+                sessionDist = 0.0
+                sessionFuel = 0.0
                 driveSecondsF = 0f
                 avgText = "--.-"
                 instantText = "--.-"
@@ -436,7 +442,7 @@ fun DashboardScreen() {
                 smoothAccel += (rawAccel.coerceIn(-3f, 3f) - smoothAccel) * 0.15f
 
                 val gear = calculateGear(displaySpeed, rd.rpm, s)
-                val distFrame = (displaySpeed / 3600f) * dt
+                val distFrame = (displaySpeed.toDouble() / 3600.0) * dt.toDouble()
                 sessionDist += distFrame
                 odo += distFrame
                 trip += distFrame
@@ -451,10 +457,10 @@ fun DashboardScreen() {
                     }
                     estimatedFlowLph(rd.rpm, displaySpeed, smoothAccel, rd.coolant, s.fuelFactor)
                 }
-                val fuelUsed = flowLph * (dt / 3600f)
+                val fuelUsed = flowLph.toDouble() * (dt.toDouble() / 3600.0)
                 sessionFuel += fuelUsed
-                fuel = (fuel - fuelUsed).coerceAtLeast(0f)
-                val (avg, range) = avgAndRange(sessionDist, sessionFuel, fuel)
+                fuel = (fuel - fuelUsed).coerceAtLeast(0.0)
+                val (avg, range) = avgAndRange(sessionDist.toFloat(), sessionFuel.toFloat(), fuel.toFloat())
                 avgText = avg
                 rangeVal = range
                 instantText = if (displaySpeed >= 5f && flowLph > 0f) {
@@ -475,7 +481,7 @@ fun DashboardScreen() {
                     batt = rd.batt,
                     gear = gear,
                     time = currentTime,
-                    trip = trip,
+                    trip = trip.toFloat(),
                     avgCons = avgText,
                     instantCons = instantText,
                     fuelFlowLph = flowLph,
@@ -526,7 +532,7 @@ fun DashboardScreen() {
                 if (cRpm > 7000f) demoBatt = 15.2f
                 if (latestMode == "idle" && demoBatt < 11.5f) demoBatt = 12.0f
 
-                val distFrame = (cSpeed / 3600f) * dt
+                val distFrame = (cSpeed.toDouble() / 3600.0) * dt.toDouble()
                 sessionDist += distFrame
                 odo += distFrame
                 trip += distFrame
@@ -534,10 +540,10 @@ fun DashboardScreen() {
 
                 val demoInjMs = 1.2f + (cRpm / 8000f) * 6.5f
                 val demoFlow = fuelFlowLph(cRpm, demoInjMs, s.cylinders, s.injectorCcMin)
-                val fuelUsed = demoFlow * (dt / 3600f)
+                val fuelUsed = demoFlow.toDouble() * (dt.toDouble() / 3600.0)
                 sessionFuel += fuelUsed
-                fuel = (fuel - fuelUsed).coerceAtLeast(0f)
-                val (avg, range) = avgAndRange(sessionDist, sessionFuel, fuel)
+                fuel = (fuel - fuelUsed).coerceAtLeast(0.0)
+                val (avg, range) = avgAndRange(sessionDist.toFloat(), sessionFuel.toFloat(), fuel.toFloat())
                 avgText = avg
                 rangeVal = range
                 instantText = if (cSpeed >= 5f && demoFlow > 0f) {
@@ -552,7 +558,7 @@ fun DashboardScreen() {
                     gear = gear,
                     coolant = demoTemp,
                     batt = demoBatt,
-                    trip = trip,
+                    trip = trip.toFloat(),
                     time = currentTime,
                     avgCons = avgText,
                     instantCons = instantText,
@@ -564,7 +570,7 @@ fun DashboardScreen() {
                 instantText = "--.-"
                 state = latestState.copy(
                     time = currentTime,
-                    trip = trip,
+                    trip = trip.toFloat(),
                     avgCons = avgText,
                     instantCons = "--.-",
                     fuelFlowLph = 0f,
@@ -574,13 +580,14 @@ fun DashboardScreen() {
 
             // Сохраняем ODO/топливо чаще (~2 раза в секунду), чтобы не терять короткие поездки
             if (saveCounter % 30 == 0) {
-                currentFuel = fuel
+                currentFuel = fuel.toFloat()
                 currentOdo = odo
                 prefs.edit()
-                    .putFloat("currentFuel", fuel)
-                    .putFloat("savedOdo", odo)
+                    .putFloat("currentFuel", fuel.toFloat())
+                    .putString("savedOdo", odo.toString())
                     .apply()
             }
+            delay(16L)
         }
     }
 
@@ -1462,10 +1469,10 @@ fun DashboardScreen() {
                 )
 
                 SettingsSection("Панель приборов") {
-                    SettingsField("Общий пробег (км)", currentOdo) { newVal ->
+                    SettingsField("Общий пробег (км)", currentOdo.toFloat()) { newVal ->
                         val v = newVal.coerceAtLeast(0f)
-                        currentOdo = v
-                        prefs.edit().putFloat("savedOdo", v).apply()
+                        currentOdo = v.toDouble()
+                        prefs.edit().putString("savedOdo", v.toDouble().toString()).apply()
                         prefsRevision++
                     }
                 }
@@ -1592,6 +1599,19 @@ fun estimatedFlowLph(
         (lPer100 / 100f) * speedKmh * warm
     }
     return (flow * fuelFactor.coerceIn(0.4f, 2.5f)).coerceAtLeast(0f)
+}
+
+/** ODO хранится строкой Double (Float на 350 000 км теряет шаг < 0.03125 км). */
+fun loadSavedOdo(prefs: SharedPreferences): Double {
+    // Читаем через prefs.all: getString бросает ClassCastException, если ранее был сохранён Float
+    return when (val raw = prefs.all["savedOdo"]) {
+        is String -> raw.toDoubleOrNull() ?: 123190.0
+        is Float -> raw.toDouble()
+        is Double -> raw
+        is Long -> raw.toDouble()
+        is Int -> raw.toDouble()
+        else -> 123190.0
+    }
 }
 
 /** Журнал поездок хранится в SharedPreferences одной строкой: время|км|л|мин;... */
